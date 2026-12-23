@@ -1,0 +1,265 @@
+use bulkhead_core::{Action, Role, MAX_APPROVAL_TTL_SECS};
+use bulkhead_server::MAX_TOKEN_TTL_SECS;
+use clap::{Args, Parser, Subcommand};
+use serde::de::DeserializeOwned;
+use std::{net::SocketAddr, path::PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "bulkhead",
+    version,
+    about = "Manage a write-only Bulkhead vault and execute approved operations"
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub options: Options,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Args)]
+pub struct Options {
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_DB_PATH",
+        default_value = "./bulkhead.db"
+    )]
+    pub db: PathBuf,
+    /// Directory for key files when a flag or environment value is absent.
+    #[arg(long, global = true, default_value = "./keys")]
+    pub keys_dir: PathBuf,
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_MASTER_KEY_B64",
+        hide_env_values = true
+    )]
+    pub master_key_b64: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_MASTER_KEY_OLD_B64",
+        hide_env_values = true
+    )]
+    pub master_key_old_b64: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_TOKEN_PEPPER_B64",
+        hide_env_values = true
+    )]
+    pub token_pepper_b64: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_TOKEN_PEPPER_OLD_B64",
+        hide_env_values = true
+    )]
+    pub token_pepper_old_b64: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_APPROVER_PUBKEY_B64",
+        hide_env_values = true
+    )]
+    pub approver_pubkey_b64: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        env = "BULKHEAD_KILLSWITCH_PUBKEY_B64",
+        hide_env_values = true
+    )]
+    pub killswitch_pubkey_b64: Option<String>,
+    /// Use an HTTP broker instead of opening a local vault. HTTP requires loopback.
+    #[arg(long, global = true)]
+    pub url: Option<String>,
+    /// Name of the environment variable containing the remote bearer token.
+    #[arg(
+        long,
+        global = true,
+        requires = "url",
+        default_value = "BULKHEAD_TOKEN"
+    )]
+    pub token_env: String,
+}
+
+#[derive(Args)]
+pub struct Scope {
+    #[arg(long)]
+    pub tenant: String,
+    #[arg(long)]
+    pub vault: String,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Generate vault keys, owner keys and a signed level-0 switch.
+    Init {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run the broker. Configure both allowlists to enable HTTP capabilities.
+    Serve {
+        #[arg(long, env = "BULKHEAD_BIND", default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        /// Write the first admin token to a new private file (24-hour TTL).
+        #[arg(long)]
+        bootstrap_admin_token_file: Option<PathBuf>,
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        #[arg(long, default_value = "default")]
+        vault: String,
+        #[arg(long, value_delimiter = ',')]
+        allow_host: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        allow_path_prefix: Vec<String>,
+    },
+    /// Check /healthz at --url (defaults to http://127.0.0.1:8787).
+    Health,
+    /// Set, list or delete vault entries without exposing values.
+    #[command(subcommand)]
+    Secret(Secret),
+    /// Mint, list or revoke scoped bearer tokens.
+    #[command(subcommand)]
+    Token(Token),
+    /// Sign a single-use sync manifest offline.
+    Approve {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t=3600,value_parser=clap::value_parser!(i64).range(1..=MAX_APPROVAL_TTL_SECS))]
+        ttl_secs: i64,
+        #[arg(long, default_value_t = 0)]
+        max_spend_cents: u64,
+    },
+    /// Plan a sync or execute it with the owner's seal.
+    Sync {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, required_unless_present = "dry_run")]
+        approval: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        /// Local broker only. Use a loopback origin for an offline mock.
+        #[arg(long)]
+        cf_api_base: Option<String>,
+        #[arg(long)]
+        fly_api_base: Option<String>,
+    },
+    /// Call an HTTPS service with broker-injected credentials.
+    Call {
+        #[command(flatten)]
+        scope: Scope,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        method: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        secret: String,
+        #[arg(long, value_name = "bearer|custom:Header|json:field")]
+        auth: String,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        approval: Option<PathBuf>,
+    },
+    /// Inspect ledger entries or verify the hash chain.
+    #[command(subcommand)]
+    Audit(Audit),
+    /// Inspect or sign a kill-switch update.
+    #[command(subcommand)]
+    Killswitch(Killswitch),
+}
+
+#[derive(Subcommand)]
+pub enum Secret {
+    /// Read UTF-8 from a pipe or a hidden terminal prompt.
+    Set {
+        name: String,
+        #[command(flatten)]
+        scope: Scope,
+        #[arg(long, required = true, value_delimiter = ',')]
+        targets: Vec<String>,
+        /// Read stdin through EOF even on a terminal.
+        #[arg(long)]
+        stdin: bool,
+        /// Preserve the exact input, including a final line ending.
+        #[arg(long, conflicts_with = "trim_newline")]
+        raw: bool,
+        /// Strip one LF or CRLF (default).
+        #[arg(long, action=clap::ArgAction::Set, num_args=0..=1, default_missing_value="true", default_value_t=true)]
+        trim_newline: bool,
+    },
+    List(Scope),
+    Delete {
+        name: String,
+        #[command(flatten)]
+        scope: Scope,
+    },
+}
+
+fn parse_enum<T: DeserializeOwned>(s: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(s.into())).map_err(|e| e.to_string())
+}
+
+#[derive(Subcommand)]
+pub enum Token {
+    /// Issue a token. Without --out-file the raw token is returned once in JSON.
+    Mint {
+        #[command(flatten)]
+        scope: Scope,
+        #[arg(long, value_parser=parse_enum::<Role>)]
+        role: Role,
+        #[arg(long, value_delimiter=',', value_parser=parse_enum::<Action>)]
+        actions: Vec<Action>,
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
+        #[arg(long, default_value_t=86400, value_parser=clap::value_parser!(i64).range(1..=MAX_TOKEN_TTL_SECS))]
+        ttl_secs: i64,
+        #[arg(long)]
+        out_file: Option<PathBuf>,
+    },
+    List {
+        #[arg(long)]
+        tenant: String,
+    },
+    Revoke {
+        token_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Audit {
+    List {
+        #[arg(long)]
+        tenant: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Verify,
+}
+
+#[derive(Subcommand)]
+pub enum Killswitch {
+    Set {
+        #[arg(long, value_parser=clap::value_parser!(u8).range(0..=4))]
+        level: u8,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
+    Status,
+}
