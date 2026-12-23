@@ -1,0 +1,28 @@
+[package]
+name = "bulkhead-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bulkhead-core = { path = "../bulkhead-core" }
+bulkhead-crypto = { path = "../bulkhead-crypto" }
+bulkhead-store = { path = "../bulkhead-store" }
+bulkhead-guard = { path = "../bulkhead-guard" }
+bulkhead-adapters = { path = "../bulkhead-adapters" }
+axum.workspace = true
+chrono.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

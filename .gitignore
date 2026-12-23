@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.ed25519
+.env
+.env.*
+!.env.example
