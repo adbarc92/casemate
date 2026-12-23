@@ -98,6 +98,11 @@ impl SqliteStore {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
+        if expires_at <= now {
+            return Err(BulkheadError::ApprovalExpired(
+                "jti expires_at must be strictly after now".into(),
+            ));
+        }
         self.lock()?
             .execute(
                 "INSERT INTO consumed_jti (jti, tenant, action, target, consumed_at, expires_at)
@@ -151,15 +156,23 @@ impl SqliteStore {
             .map_err(storage_error)?;
         // SQLite INTEGER is signed. Preserve all 64 bits and compare as unsigned in Rust.
         let existing = tx
-            .query_row("SELECT seq FROM killswitch_state WHERE id = 1", [], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT seq, signed_json FROM killswitch_state WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
             .optional()
             .map_err(storage_error)?;
-        if existing.is_some_and(|seq| state.payload.seq < seq as u64) {
-            return Err(BulkheadError::KillSwitchActive(
-                "kill switch sequence rollback rejected".into(),
-            ));
+        if let Some((seq, existing_signed)) = existing {
+            let existing_seq = seq as u64;
+            if state.payload.seq < existing_seq
+                || (state.payload.seq == existing_seq && existing_signed != signed)
+            {
+                return Err(BulkheadError::KillSwitchActive(
+                    "kill switch sequence rollback or conflicting same-seq overwrite rejected"
+                        .into(),
+                ));
+            }
         }
         tx.execute(
             "INSERT INTO killswitch_state (id, seq, signed_json, updated_at) VALUES (1, ?1, ?2, ?3)

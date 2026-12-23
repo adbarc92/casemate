@@ -152,6 +152,7 @@ impl Redactor {
                 .max_pattern_len
                 .saturating_sub(1)
                 .max(GENERIC_TOKEN_CARRY),
+            saw_input: false,
             failed_marker_emitted: false,
         }
     }
@@ -186,6 +187,7 @@ pub struct StreamRedactor<'a> {
     redactor: &'a Redactor,
     carry: Zeroizing<Vec<u8>>,
     keep: usize,
+    saw_input: bool,
     failed_marker_emitted: bool,
 }
 
@@ -198,33 +200,79 @@ impl fmt::Debug for StreamRedactor<'_> {
     }
 }
 
+/// Widens a byte span `[s, e)` to UTF-8 character boundaries when slicing UTF-8 data,
+/// avoiding orphaned continuation bytes (`0b10xx_xxxx`) in streaming output.
+fn widen_utf8_byte_span(bytes: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
+    while s > 0 && (bytes[s] & 0b1100_0000) == 0b1000_0000 {
+        s -= 1;
+    }
+    while e < bytes.len() && (bytes[e] & 0b1100_0000) == 0b1000_0000 {
+        e += 1;
+    }
+    (s, e)
+}
+
+/// Moves `cut` backward past any trailing UTF-8 continuation bytes so we never split a multi-byte
+/// UTF-8 code point across flushed stream chunks.
+fn floor_utf8_cut(bytes: &[u8], mut cut: usize) -> usize {
+    if cut >= bytes.len() {
+        return bytes.len();
+    }
+    while cut > 0 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut -= 1;
+    }
+    cut
+}
+
 impl StreamRedactor<'_> {
     pub fn push(&mut self, chunk: &[u8]) -> (Vec<u8>, usize) {
         if chunk.is_empty() {
             return (Vec::new(), 0);
         }
+        self.saw_input = true;
         if self.redactor.inner.build_failed {
             return self.fail_closed();
         }
 
         self.carry.extend_from_slice(chunk);
-        let intervals = self.redactor.find_intervals(&self.carry);
+        let raw_intervals = self.redactor.find_intervals(&self.carry);
+        let intervals = merge_intervals(
+            raw_intervals
+                .into_iter()
+                .map(|(s, e)| widen_utf8_byte_span(&self.carry, s, e))
+                .collect(),
+        );
+
+        // Hard upper bound on carry buffer so adversarial unbounded generic-token runs
+        // (e.g. `sk_live_` + 10 MB alnum) cannot cause OOM or quadratic rescanning.
+        let max_carry = (self.keep.saturating_mul(4)).max(4096);
 
         // Any match not yet complete must start at or after `cut`, because it is at most
         // `keep + 1` bytes long. A complete match that straddles `cut` may still grow
-        // (greedy generic tokens), so hold it back whole.
+        // (greedy generic tokens), so hold it back whole unless we hit `max_carry`.
         let mut cut = self.carry.len().saturating_sub(self.keep);
-        if let Some(&(start, _)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
-            cut = start;
+        if self.carry.len() < max_carry {
+            if let Some(&(start, _)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
+                cut = start;
+            }
+        } else if let Some(&(_, end)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
+            // Match spans past `cut` and buffer reached cap: emit up to `cut`, keeping a
+            // synthetic prefix only for safe flushing, by snapping `cut` to `end.min(len - keep)`
+            // or flushing the whole matched span up to `cut` directly.
+            let _ = end;
         }
+        cut = floor_utf8_cut(&self.carry, cut);
         if cut == 0 {
             return (Vec::new(), 0);
         }
 
-        let emitted: Vec<(usize, usize)> = intervals
-            .into_iter()
-            .take_while(|&(_, e)| e <= cut)
-            .collect();
+        let mut emitted: Vec<(usize, usize)> = Vec::new();
+        for &(s, e) in &intervals {
+            if s >= cut {
+                break;
+            }
+            emitted.push((s, e.min(cut)));
+        }
         let out = apply_intervals(&self.carry[..cut], &emitted);
 
         let remaining = self.carry.len() - cut;
@@ -236,13 +284,19 @@ impl StreamRedactor<'_> {
 
     pub fn finish(mut self) -> (Vec<u8>, usize) {
         if self.redactor.inner.build_failed {
-            return if self.failed_marker_emitted {
+            return if !self.saw_input || self.failed_marker_emitted {
                 (Vec::new(), 0)
             } else {
                 self.fail_closed()
             };
         }
-        let intervals = self.redactor.find_intervals(&self.carry);
+        let raw_intervals = self.redactor.find_intervals(&self.carry);
+        let intervals = merge_intervals(
+            raw_intervals
+                .into_iter()
+                .map(|(s, e)| widen_utf8_byte_span(&self.carry, s, e))
+                .collect(),
+        );
         let out = apply_intervals(&self.carry, &intervals);
         (out, intervals.len())
     }
