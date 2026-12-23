@@ -73,6 +73,16 @@ fn destination(req: &CapabilityRequest, cfg: &HttpCapabilityConfig) -> Result<Ur
     url.set_port(cfg.port_override_for_tests)
         .map_err(|_| invalid())?;
     url.set_path(path.as_str());
+    if let Some(q) = req.query.as_deref() {
+        for pair in q.split('&') {
+            let key = pair.split('=').next().unwrap_or("");
+            if key.eq_ignore_ascii_case("_method") {
+                return Err(BulkheadError::Forbidden(
+                    "query method override parameter is forbidden".into(),
+                ));
+            }
+        }
+    }
     url.set_query(req.query.as_deref());
     Ok(url)
 }
@@ -85,6 +95,7 @@ fn reserved(name: &HeaderName) -> bool {
             | "authorization"
             | "proxy-authorization"
             | "proxy-authenticate"
+            | "accept-encoding"
             | "content-length"
             | "transfer-encoding"
             | "connection"
@@ -94,6 +105,7 @@ fn reserved(name: &HeaderName) -> bool {
             | "trailer"
             | "upgrade"
             | "x-http-method-override"
+            | "x-http-method"
             | "x-method-override"
             | "x-method"
     )
@@ -183,6 +195,7 @@ pub async fn execute_http_capability(
             headers.insert(name, header_value(value)?);
         }
     }
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     let mut body = req.body.clone();
     let basic = inject(req, secret, &mut headers, &mut body)?;
     let mut secrets = extra_secrets_to_redact.to_vec();
@@ -196,6 +209,14 @@ pub async fn execute_http_capability(
         request = request.body(body);
     }
     let response = request.send().await.map_err(request_error)?;
+    for enc in response.headers().get_all(CONTENT_ENCODING) {
+        let raw = enc.to_str().unwrap_or("").trim();
+        if !raw.is_empty() && !raw.eq_ignore_ascii_case("identity") {
+            return Err(BulkheadError::AdapterError(
+                "compressed upstream response refused to preserve response redaction".into(),
+            ));
+        }
+    }
     let status = response.status().as_u16();
     let mut headers = BTreeMap::new();
     let mut redactions_applied = 0;
