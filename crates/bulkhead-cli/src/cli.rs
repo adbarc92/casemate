@@ -26,37 +26,10 @@ pub struct Options {
         default_value = "./bulkhead.db"
     )]
     pub db: PathBuf,
-    /// Directory for key files when a flag or environment value is absent.
+    /// Directory for key files. BULKHEAD_MASTER_KEY_B64 and BULKHEAD_TOKEN_PEPPER_B64
+    /// (plus *_OLD_B64 for rotation) override master.key and token_pepper.key.
     #[arg(long, global = true, default_value = "./keys")]
     pub keys_dir: PathBuf,
-    #[arg(
-        long,
-        global = true,
-        env = "BULKHEAD_MASTER_KEY_B64",
-        hide_env_values = true
-    )]
-    pub master_key_b64: Option<String>,
-    #[arg(
-        long,
-        global = true,
-        env = "BULKHEAD_MASTER_KEY_OLD_B64",
-        hide_env_values = true
-    )]
-    pub master_key_old_b64: Option<String>,
-    #[arg(
-        long,
-        global = true,
-        env = "BULKHEAD_TOKEN_PEPPER_B64",
-        hide_env_values = true
-    )]
-    pub token_pepper_b64: Option<String>,
-    #[arg(
-        long,
-        global = true,
-        env = "BULKHEAD_TOKEN_PEPPER_OLD_B64",
-        hide_env_values = true
-    )]
-    pub token_pepper_old_b64: Option<String>,
     #[arg(
         long,
         global = true,

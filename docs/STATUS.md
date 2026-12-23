@@ -1,6 +1,6 @@
 # Bulkhead — Repo Status
 
-**Branch:** `feat/bulkhead-v1` | **Status:** v0.1.0 complete, 141/141 tests green, release binary built
+**Branch:** `feat/bulkhead-v1` | **Status:** v0.1.0 complete, 161/161 tests green, release binary built
 
 ## What Shipped
 Platform-agnostic, write-only Agent Secrets & Capability Broker in Rust (7-crate workspace, Apache-2.0, zero paywalls, zero MITM Root CA):
@@ -10,11 +10,11 @@ Platform-agnostic, write-only Agent Secrets & Capability Broker in Rust (7-crate
 - **`bulkhead-guard`** — Single-pass DFA Aho-Corasick streaming multi-encoding overlap redactor (raw, hex, base64/base64url, UTF-16LE base64, URL/double-URL, JSON/HTML, head/tail fragments, generic provider tokens; UTF-8 safe & bounded carry), DNS-pinned fail-closed IPv4/IPv6/CGNAT/metadata/RFC2765/NAT64 SSRF egress guard, default-deny policy engine.
 - **`bulkhead-adapters`** — Direct HTTPS Cloudflare Pages (`secret_text` + `plain_text`), Cloudflare Workers, Fly GraphQL, and zero-MITM typed `HttpCapabilityAdapter` (strips `Accept-Encoding`/method-override headers & `_method` query, refuses compressed upstream responses fail-closed, scrubs response headers & body).
 - **`bulkhead-server`** — Async Axum HTTP service (`#![deny(unsafe_code)]`), constant-time bearer auth, duplicate-key-rejecting `StrictJson`, `RLIMIT_CORE=0` on Unix, full `/v1/*` API + `/healthz`.
-- **`bulkhead-cli`** — Single cross-platform binary (`init`, `serve`, `health`, `secret`, `token`, `approve`, `sync`, `call`, `audit`, `killswitch`) + hardened non-root `Dockerfile` / `docker-compose.yml` + 9-target `examples/eleuteria-pages.manifest.toml`.
+- **`bulkhead-cli`** — Single cross-platform binary (`init`, `serve`, `health`, `secret`, `token`, `approve`, `sync`, `call`, `audit`, `killswitch`) with owner-only Windows NTFS ACL hardening (`icacls` SDDL verification, fail-closed on permissive ACLs/inheritance/symlinks), Unix `0600` enforcement, env/keyfile-only secret key loading (CLI `--master-key-*`/`--token-pepper-*` flags removed with scrubbed diagnostics) + hardened non-root `Dockerfile` / `docker-compose.yml` + 9-target `examples/eleuteria-pages.manifest.toml`.
 
 ## Verification Evidence
-- **Tests:** `141 passed; 0 failed` (`core`: 3, `crypto`: 54, `store`: 9, `guard`: 40, `adapters`: 11, `server`: 14 incl. 6 red-team + 1 perf oracle, `cli`: 10 binary E2E).
-- **Cross-family reviews:** Every crate independently reviewed across Claude Opus 5.5 and GPT-6.3-Astra; verified High/Medium findings fixed (compressed-response redaction bypass, UTF-8/bounded streaming carry, concurrent rotation version conflict, same-seq kill-switch conflict, manifest `deny_unknown_fields`, active-only admin bootstrap).
+- **Tests:** `161 passed; 0 failed` (`core`: 3, `crypto`: 54, `store`: 9, `guard`: 40, `adapters`: 11, `server`: 14 incl. 6 red-team + 1 perf oracle, `cli`: 19 unit + 11 binary E2E).
+- **Cross-family reviews:** Every crate independently reviewed across Claude Opus 5.5 and GPT-6.3-Astra; verified High/Medium findings fixed (compressed-response redaction bypass, UTF-8/bounded streaming carry, concurrent rotation version conflict, same-seq kill-switch conflict, manifest `deny_unknown_fields`, active-only admin bootstrap, symlink/non-regular file rejection, SDDL alias/flag/rights validation, `\\?\` verbatim path handling, and publish cleanup error propagation).
 - **Neon `perf-audit` (`--release`):**
   - Vault v2 AEAD round-trip: `384,941` → **`689,284 ops/sec`** (`1.79×`)
   - Streaming redactor (50 secrets, 10 MiB / 4 KiB chunks): `336.67` → **`378.04 MB/s`** (`26.45 ms`)
@@ -24,4 +24,4 @@ Platform-agnostic, write-only Agent Secrets & Capability Broker in Rust (7-crate
 ## Open / Next Owner Actions (Tier 2)
 1. Run `bulkhead init --out-dir <private-dir>` to mint live keys (`approver.ed25519` stays owner-only).
 2. Load Eleuteria secrets via stdin (`bulkhead secret set ...`) and run `bulkhead sync --manifest examples/eleuteria-pages.manifest.toml --dry-run` → `bulkhead approve` → live sync.
-3. Optional hardening follow-ups: tighten NTFS ACLs on keyfiles on Windows (`icacls` in `keys.rs`), remove CLI argv key flags (`--master-key-b64` env/file only), and patch the 3 Critical bugs in `llm-suite/tools/desk-runner/` if keeping the legacy PowerShell runner active.
+3. Optional follow-up outside this repo: patch the 3 Critical bugs in `llm-suite/tools/desk-runner/` if keeping the legacy PowerShell runner active.

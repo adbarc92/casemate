@@ -1,5 +1,5 @@
 use crate::{cli::Options, print_json};
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bulkhead_core::{
     KillSwitchPayload, SecretBytes, SecretString, SignedKillSwitch, KILLSWITCH_DOMAIN_V1,
@@ -13,26 +13,53 @@ use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use rand::{rngs::OsRng, RngCore};
 use serde_json::json;
-use std::{fs, io::Write, path::Path};
+use std::{env::VarError, fs, io::Write, path::Path};
 use tempfile::NamedTempFile;
 
-fn read_key(path: &Path) -> Result<SecretString> {
+/// Read a secret keyfile only after confirming it is private to the current user.
+pub fn read_private_key(path: &Path) -> Result<SecretString> {
+    verify_private_acl(path)
+        .with_context(|| format!("refusing to read key {}", path.display()))?;
     fs::read_to_string(path)
         .map(SecretString::new)
         .with_context(|| format!("cannot read key {}", path.display()))
 }
 
+/// Public keys may be world-readable.
+pub fn read_public_key(path: &Path) -> Result<SecretString> {
+    fs::read_to_string(path)
+        .map(SecretString::new)
+        .with_context(|| format!("cannot read key {}", path.display()))
+}
+
+// A present-but-empty or invalid value is returned so it fails closed later
+// instead of silently falling back to a keyfile. Errors never include values.
+fn env_secret(name: &str) -> Result<Option<SecretString>> {
+    match std::env::var(name) {
+        Ok(v) => Ok(Some(SecretString::new(v))),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(raw)) => {
+            drop(SecretBytes::new(raw.into_encoded_bytes()));
+            bail!("{name} is not valid UTF-8")
+        }
+    }
+}
+
 pub fn config(opts: &mut Options) -> Result<BrokerConfig> {
-    let load = |value: Option<String>, file: &str| match value {
-        Some(v) => Ok(SecretString::new(v)),
-        None => read_key(&opts.keys_dir.join(file)),
+    let private = |name: &str, file: &str| match env_secret(name)? {
+        Some(v) => Ok(v),
+        None => read_private_key(&opts.keys_dir.join(file)),
     };
-    let master = load(opts.master_key_b64.take(), "master.key")?;
-    let pepper = load(opts.token_pepper_b64.take(), "token_pepper.key")?;
-    let old_master = opts.master_key_old_b64.take().map(SecretString::new);
-    let old_pepper = opts.token_pepper_old_b64.take().map(SecretString::new);
-    let approver = load(opts.approver_pubkey_b64.take(), "approver.pub")?;
-    let switch = load(opts.killswitch_pubkey_b64.take(), "killswitch.pub")?;
+    let master = private("BULKHEAD_MASTER_KEY_B64", "master.key")?;
+    let pepper = private("BULKHEAD_TOKEN_PEPPER_B64", "token_pepper.key")?;
+    let old_master = env_secret("BULKHEAD_MASTER_KEY_OLD_B64")?;
+    let old_pepper = env_secret("BULKHEAD_TOKEN_PEPPER_OLD_B64")?;
+    let public = |value: Option<String>, file: &str| match value {
+        Some(v) => Ok(SecretString::new(v)),
+        None => read_public_key(&opts.keys_dir.join(file)),
+    };
+    let approver = public(opts.approver_pubkey_b64.take(), "approver.pub")?;
+    let switch = public(opts.killswitch_pubkey_b64.take(), "killswitch.pub")?;
     Ok(BrokerConfig::new(
         VaultKeyring::from_base64(
             master.expose().trim(),
@@ -50,7 +77,7 @@ pub fn config(opts: &mut Options) -> Result<BrokerConfig> {
 }
 
 pub fn signing_key(path: &Path) -> Result<SigningKey> {
-    let key = read_key(path)?;
+    let key = read_private_key(path)?;
     let bytes = SecretBytes::new(
         STANDARD
             .decode(key.expose().trim())
@@ -85,7 +112,8 @@ pub fn signed_switch(
 }
 
 // Stage on the destination filesystem so a partial write never publishes a key.
-// tempfile creates private files with mode 0600 on Unix.
+// The empty temp file is restricted to the current user before any secret
+// bytes are written to it.
 pub fn stage(path: &Path, force: bool) -> Result<NamedTempFile> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         ensure!(
@@ -98,7 +126,11 @@ pub fn stage(path: &Path, force: bool) -> Result<NamedTempFile> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    NamedTempFile::new_in(dir).with_context(|| format!("cannot create file in {}", dir.display()))
+    let file = NamedTempFile::new_in(dir)
+        .with_context(|| format!("cannot create file in {}", dir.display()))?;
+    tighten_private_acl(file.path())
+        .with_context(|| format!("cannot make staged file for {} private", path.display()))?;
+    Ok(file)
 }
 
 pub fn publish(mut file: NamedTempFile, path: &Path, data: &[u8], force: bool) -> Result<()> {
@@ -110,7 +142,322 @@ pub fn publish(mut file: NamedTempFile, path: &Path, data: &[u8], force: bool) -
         file.persist_noclobber(path)
     }
     .with_context(|| format!("cannot publish {}", path.display()))?;
+    if let Err(err) = verify_private_acl(path) {
+        // Do not leave secret bytes behind a permissive ACL.
+        let msg = match fs::remove_file(path) {
+            Ok(()) => format!(
+                "{} was not private after publishing and was removed",
+                path.display()
+            ),
+            Err(rm_err) => format!(
+                "{} was not private after publishing and could not be removed ({rm_err})",
+                path.display()
+            ),
+        };
+        return Err(err.context(msg));
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+pub fn tighten_private_acl(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("cannot set mode 0600 on {}", path.display()))?;
+    verify_private_acl(path)
+}
+
+#[cfg(unix)]
+pub fn verify_private_acl(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot access {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "refusing non-regular file or symlink {}",
+        path.display()
+    );
+    let mode = meta.permissions().mode();
+    ensure!(
+        mode & 0o077 == 0,
+        "{} is accessible to group or others (mode {:03o}); run chmod 600",
+        path.display(),
+        mode & 0o777
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+pub use win::{tighten_private_acl, verify_private_acl};
+
+#[cfg(not(any(unix, windows)))]
+pub fn tighten_private_acl(path: &Path) -> Result<()> {
+    bail!("cannot restrict permissions on {} on this platform", path.display())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn verify_private_acl(path: &Path) -> Result<()> {
+    bail!("cannot verify permissions on {} on this platform", path.display())
+}
+
+#[cfg(windows)]
+mod win {
+    use super::sddl;
+    use anyhow::{ensure, Context, Result};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::{Command, Output},
+        sync::OnceLock,
+    };
+
+    // Resolve system tools by absolute path so CWD/PATH cannot hijack them.
+    fn system32(exe: &str) -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join(exe)
+    }
+
+    fn run_tool(exe: &str, configure: impl FnOnce(&mut Command)) -> Result<Output> {
+        let program = system32(exe);
+        let mut cmd = Command::new(&program);
+        configure(&mut cmd);
+        let out = cmd
+            .output()
+            .with_context(|| format!("cannot run {}", program.display()))?;
+        let diag = if out.stderr.is_empty() {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        ensure!(
+            out.status.success(),
+            "{exe} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(diag).trim()
+        );
+        Ok(out)
+    }
+
+    fn current_sid() -> Result<&'static str> {
+        static SID: OnceLock<String> = OnceLock::new();
+        if let Some(sid) = SID.get() {
+            return Ok(sid);
+        }
+        let out = run_tool("whoami.exe", |c| {
+            c.args(["/user", "/fo", "csv", "/nh"]);
+        })?;
+        let sid = sddl::parse_whoami_sid(&String::from_utf8_lossy(&out.stdout))?;
+        Ok(SID.get_or_init(|| sid))
+    }
+
+    // Absolute paths keep icacls from reading a leading '/' as a switch;
+    // wildcards would let icacls act on files other than the one we read.
+    pub(super) fn icacls_target(path: &Path) -> Result<PathBuf> {
+        let target = std::path::absolute(path)
+            .with_context(|| format!("cannot resolve {}", path.display()))?;
+        sddl::reject_wildcards(&target.to_string_lossy())
+            .with_context(|| format!("refusing wildcard path {}", path.display()))?;
+        Ok(target)
+    }
+
+    pub fn tighten_private_acl(path: &Path) -> Result<()> {
+        let sid = current_sid()?;
+        let target = icacls_target(path)?;
+        run_tool("icacls.exe", |c| {
+            c.arg(&target)
+                .args(["/inheritance:r", "/grant:r"])
+                .arg(format!("*{sid}:(R,W,D)"))
+                .arg("/q");
+        })
+        .with_context(|| format!("cannot restrict permissions on {}", path.display()))?;
+        // Fail closed if the filesystem silently ignored the change.
+        verify_private_acl(path)
+    }
+
+    pub fn verify_private_acl(path: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("cannot access {}", path.display()))?;
+        ensure!(
+            meta.is_file(),
+            "refusing non-regular file or symlink {}",
+            path.display()
+        );
+        let sid = current_sid()?;
+        let target = icacls_target(path)?;
+        let tmp = tempfile::tempdir().context("cannot create a directory for the ACL check")?;
+        let save = tmp.path().join("acl.sddl");
+        run_tool("icacls.exe", |c| {
+            c.arg(&target).arg("/save").arg(&save).arg("/q");
+        })
+        .with_context(|| format!("cannot read permissions of {}", path.display()))?;
+        let raw = fs::read(&save).context("cannot read the saved ACL")?;
+        let text = sddl::decode_save_file(&raw)?;
+        sddl::check_owner_only_dacl(&text, sid).with_context(|| {
+            format!(
+                "{} must be accessible only by the current user (no inheritance)",
+                path.display()
+            )
+        })
+    }
+}
+
+// Pure parsing, compiled for tests on every platform.
+#[cfg(any(windows, test))]
+mod sddl {
+    use anyhow::{anyhow, bail, ensure, Result};
+
+    const ACE_FLAGS: [&str; 6] = ["OI", "CI", "NP", "IO", "SA", "FA"];
+    const ACE_RIGHTS: [&str; 25] = [
+        "FA", "FR", "FW", "FX", "GA", "GR", "GW", "GX", "RC", "SD", "WD", "WO", "CC", "DC", "LC",
+        "SW", "RP", "WP", "DT", "LO", "CR", "KA", "KR", "KW", "KX",
+    ];
+
+    fn chunks_in(s: &str, allowed: &[&str]) -> bool {
+        s.len() % 2 == 0
+            && s
+                .as_bytes()
+                .chunks(2)
+                .all(|c| allowed.iter().any(|a| a.as_bytes() == c))
+    }
+
+    fn valid_ace_flags(flags: &str) -> bool {
+        chunks_in(flags, &ACE_FLAGS)
+    }
+
+    fn valid_ace_rights(rights: &str) -> bool {
+        if let Some(hex) = rights.strip_prefix("0x") {
+            (1..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !rights.is_empty() && chunks_in(rights, &ACE_RIGHTS)
+        }
+    }
+
+    // SDDL writes some well-known SIDs as aliases instead of the full string.
+    fn trustee_matches(trustee: &str, sid: &str) -> bool {
+        trustee == sid
+            || (sid == "S-1-5-18" && trustee == "SY")
+            || (sid == "S-1-5-19" && trustee == "LS")
+            || (sid == "S-1-5-20" && trustee == "NS")
+            || (sid.starts_with("S-1-5-21-") && sid.ends_with("-500") && trustee == "LA")
+    }
+
+    /// Reject icacls wildcards, ignoring the `?` in a `\\?\` verbatim prefix.
+    pub fn reject_wildcards(path: &str) -> Result<()> {
+        let body = path.strip_prefix(r"\\?\").unwrap_or(path);
+        ensure!(!body.contains(['*', '?']), "path contains a wildcard");
+        Ok(())
+    }
+
+    pub fn is_valid_sid(sid: &str) -> bool {
+        sid.strip_prefix("S-1-").is_some_and(|rest| {
+            let parts: Vec<&str> = rest.split('-').collect();
+            parts.len() >= 2
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+    }
+
+    /// Parse `whoami /user /fo csv /nh` output: `"host\user","S-1-5-..."`.
+    pub fn parse_whoami_sid(stdout: &str) -> Result<String> {
+        let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+        let line = lines.next().ok_or_else(|| anyhow!("whoami returned no user"))?;
+        ensure!(lines.next().is_none(), "whoami returned more than one user");
+        let (_, field) = line
+            .rsplit_once(',')
+            .ok_or_else(|| anyhow!("whoami returned an unexpected format"))?;
+        let field = field.trim();
+        let sid = field
+            .strip_prefix('"')
+            .and_then(|f| f.strip_suffix('"'))
+            .unwrap_or(field);
+        ensure!(is_valid_sid(sid), "whoami returned an unexpected SID");
+        Ok(sid.to_owned())
+    }
+
+    /// Decode an `icacls /save` file: UTF-16LE with or without BOM, or UTF-8.
+    pub fn decode_save_file(raw: &[u8]) -> Result<String> {
+        fn utf16(bytes: &[u8]) -> Result<String> {
+            ensure!(bytes.len() % 2 == 0, "saved ACL has odd UTF-16 length");
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).map_err(|_| anyhow!("saved ACL is not valid UTF-16"))
+        }
+        if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+            utf16(rest)
+        } else if raw.len() >= 2 && raw[1] == 0 {
+            utf16(raw)
+        } else {
+            let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+            String::from_utf8(body.to_vec()).map_err(|_| anyhow!("saved ACL is not valid UTF-8"))
+        }
+    }
+
+    /// Accept only a protected DACL whose every ACE is an explicit Allow for `sid`.
+    pub fn check_owner_only_dacl(text: &str, sid: &str) -> Result<()> {
+        let mut dacls = text.lines().map(str::trim).filter(|l| l.starts_with("D:"));
+        let dacl = dacls.next().ok_or_else(|| anyhow!("no DACL found"))?;
+        ensure!(dacls.next().is_none(), "more than one DACL found");
+        let body = &dacl[2..];
+        let first = body
+            .find('(')
+            .ok_or_else(|| anyhow!("null or empty DACL: {dacl}"))?;
+        let mut flags = &body[..first];
+        let mut protected = false;
+        while !flags.is_empty() {
+            if let Some(rest) = flags.strip_prefix('P') {
+                protected = true;
+                flags = rest;
+            } else if let Some(rest) = flags
+                .strip_prefix("AI")
+                .or_else(|| flags.strip_prefix("AR"))
+            {
+                flags = rest;
+            } else {
+                bail!("unexpected DACL flags: {dacl}");
+            }
+        }
+        ensure!(protected, "DACL inherits from its parent (missing P): {dacl}");
+        let mut rest = &body[first..];
+        let mut count = 0usize;
+        while let Some(after) = rest.strip_prefix('(') {
+            let end = after
+                .find(')')
+                .ok_or_else(|| anyhow!("malformed ACE: {dacl}"))?;
+            let ace = &after[..end];
+            let parts: Vec<&str> = ace.split(';').collect();
+            ensure!(parts.len() == 6, "malformed ACE ({ace}): {dacl}");
+            ensure!(parts[0] == "A", "non-Allow ACE ({ace}): {dacl}");
+            ensure!(
+                valid_ace_flags(parts[1]),
+                "inherited or unknown ACE flags ({ace}): {dacl}"
+            );
+            ensure!(
+                valid_ace_rights(parts[2]),
+                "invalid ACE rights ({ace}): {dacl}"
+            );
+            ensure!(
+                parts[3].is_empty() && parts[4].is_empty(),
+                "malformed ACE ({ace}): {dacl}"
+            );
+            ensure!(
+                trustee_matches(parts[5], sid),
+                "trustee {} has access: {dacl}",
+                parts[5]
+            );
+            count += 1;
+            rest = &after[end + 1..];
+        }
+        ensure!(count >= 1, "empty DACL: {dacl}");
+        ensure!(rest.is_empty(), "unexpected data after ACEs: {dacl}");
+        Ok(())
+    }
 }
 
 fn random_base64() -> SecretString {
@@ -151,4 +498,247 @@ pub fn init(dir: &Path, force: bool) -> Result<()> {
         "killswitch_key_id":initial.payload.signer_key_id,
         "paths":paths,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sddl::{
+        check_owner_only_dacl, decode_save_file, is_valid_sid, parse_whoami_sid, reject_wildcards,
+    };
+    use super::*;
+
+    const SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
+    fn dacl(s: &str) -> String {
+        format!("master.key\r\n{}\r\n", s.replace("{SID}", SID))
+    }
+
+    fn ok(s: &str) {
+        check_owner_only_dacl(&dacl(s), SID).unwrap_or_else(|e| panic!("{s}: {e:#}"));
+    }
+
+    fn rejected(s: &str) {
+        assert!(check_owner_only_dacl(&dacl(s), SID).is_err(), "accepted {s}");
+    }
+
+    #[test]
+    fn protected_owner_only_dacl_passes() {
+        ok("D:PAI(A;;0x1301bf;;;{SID})");
+        ok("D:P(A;;FA;;;{SID})");
+        ok("D:PAI(A;;FR;;;{SID})(A;;FW;;;{SID})");
+    }
+
+    #[test]
+    fn missing_protected_flag_fails() {
+        rejected("D:AI(A;;FA;;;{SID})");
+        rejected("D:(A;;FA;;;{SID})");
+        rejected("D:XP(A;;FA;;;{SID})");
+    }
+
+    #[test]
+    fn inherited_ace_fails() {
+        rejected("D:PAI(A;ID;FA;;;{SID})");
+        rejected("D:PAI(A;;FA;;;{SID})(A;OICIID;FA;;;{SID})");
+    }
+
+    #[test]
+    fn extra_trustee_fails() {
+        for other in ["BU", "WD", "BA", "SY", "AU", "S-1-5-21-1-2-3-1002"] {
+            rejected(&format!("D:PAI(A;;FA;;;{{SID}})(A;;FR;;;{other})"));
+            rejected(&format!("D:PAI(A;;FR;;;{other})"));
+        }
+    }
+
+    #[test]
+    fn non_allow_ace_fails() {
+        rejected("D:PAI(D;;FA;;;WD)(A;;FA;;;{SID})");
+        rejected("D:PAI(OA;;FA;;;{SID})");
+    }
+
+    #[test]
+    fn null_or_empty_dacl_fails() {
+        rejected("D:NO_ACCESS_CONTROL");
+        rejected("D:P");
+        rejected("D:PAI");
+        rejected("D:");
+        assert!(check_owner_only_dacl("master.key\r\n", SID).is_err());
+        assert!(check_owner_only_dacl("", SID).is_err());
+    }
+
+    #[test]
+    fn malformed_ace_fails() {
+        rejected("D:PAI(A;;FA;;{SID})");
+        rejected("D:PAI(A;;FA;;;;{SID})");
+        rejected("D:PAI(A;;FA;;;{SID}");
+        rejected("D:PAI(A;;FA;;;{SID})x");
+        rejected("D:PAI(A;;FA;;;{SID}) (A;;FA;;;{SID})");
+        rejected("D:PAI(A;;FA;;;{SID})S:(ML;;NW;;;LW)");
+        rejected("D:PAI(A;;FA;guid;;{SID})");
+        rejected("D:PAI(XA;;FA;;;{SID};(Member_of {SID(BA)}))");
+    }
+
+    #[test]
+    fn multiple_dacl_lines_fail() {
+        let text = format!("a\r\nD:P(A;;FA;;;{SID})\r\nb\r\nD:P(A;;FA;;;{SID})\r\n");
+        assert!(check_owner_only_dacl(&text, SID).is_err());
+    }
+
+    #[test]
+    fn decodes_utf16_with_and_without_bom_and_utf8() {
+        let text = dacl("D:PAI(A;;FA;;;{SID})");
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut bom = vec![0xFF, 0xFE];
+        bom.extend_from_slice(&utf16);
+        for raw in [bom, utf16, text.clone().into_bytes()] {
+            let decoded = decode_save_file(&raw).unwrap();
+            assert_eq!(decoded, text);
+            check_owner_only_dacl(&decoded, SID).unwrap();
+        }
+        assert!(decode_save_file(&[0xFF, 0xFE, b'D']).is_err());
+    }
+
+    #[test]
+    fn sid_validation() {
+        assert!(is_valid_sid(SID));
+        assert!(is_valid_sid("S-1-5-18"));
+        for bad in ["", "S-1-", "S-1-5-", "S-1-5--1", "S-1-5-21-abc", "BU", "s-1-5-18"] {
+            assert!(!is_valid_sid(bad), "{bad}");
+        }
+        assert_eq!(
+            parse_whoami_sid(&format!("\"host\\alex\",\"{SID}\"\r\n")).unwrap(),
+            SID
+        );
+        assert!(parse_whoami_sid("\"host\\alex\",\"S-1-5-21-x\"\r\n").is_err());
+        assert!(parse_whoami_sid("").is_err());
+        assert!(parse_whoami_sid(&format!("\"a\",\"{SID}\"\r\n\"b\",\"{SID}\"\r\n")).is_err());
+    }
+
+    #[test]
+    fn well_known_aliases_match_only_their_sid() {
+        let check = |dacl: &str, sid: &str| check_owner_only_dacl(dacl, sid).is_ok();
+        let la = "S-1-5-21-1111111111-2222222222-3333333333-500";
+        for (sid, alias) in [
+            ("S-1-5-18", "SY"),
+            ("S-1-5-19", "LS"),
+            ("S-1-5-20", "NS"),
+            (la, "LA"),
+        ] {
+            assert!(check(&format!("D:PAI(A;;FA;;;{alias})"), sid), "{alias}");
+            assert!(check(&format!("D:PAI(A;;FA;;;{sid})"), sid), "{sid}");
+            assert!(!check(&format!("D:PAI(A;;FA;;;{alias})"), SID), "{alias}");
+        }
+        assert!(!check("D:PAI(A;;FA;;;SY)", "S-1-5-19"));
+        assert!(!check("D:PAI(A;;FA;;;LA)", "S-1-5-21-1-2-3-1500"));
+        assert!(!check("D:PAI(A;;FA;;;LA)", "S-1-5-32-500"));
+        assert!(!check("D:PAI(A;;FA;;;BA)", "S-1-5-18"));
+    }
+
+    #[test]
+    fn invalid_ace_flags_fail() {
+        for flags in ["ID", "OICIID", "XX", "O", "OIC", "oi", "IDOI"] {
+            rejected(&format!("D:PAI(A;{flags};FA;;;{{SID}})"));
+        }
+        for flags in ["OI", "CI", "OICI", "NP", "IO", "SA", "FA"] {
+            ok(&format!("D:PAI(A;{flags};FA;;;{{SID}})"));
+        }
+    }
+
+    #[test]
+    fn invalid_ace_rights_fail() {
+        for rights in [
+            "", "0x", "0x123456789", "0xZZ", "0X1F", "F", "FAF", "XX", "fa", "FA ", "0x-1",
+        ] {
+            rejected(&format!("D:PAI(A;;{rights};;;{{SID}})"));
+        }
+        for rights in ["0x1", "0x1301bf", "0x1F01FF", "0xFFFFFFFF", "FA", "FRFW", "RCSDWDWO", "KAKX"] {
+            ok(&format!("D:PAI(A;;{rights};;;{{SID}})"));
+        }
+    }
+
+    #[test]
+    fn short_sid_and_bare_csv_rejected() {
+        assert!(!is_valid_sid("S-1-5"));
+        assert!(is_valid_sid("S-1-5-18"));
+        assert!(parse_whoami_sid("S-1-5-18\r\n").is_err());
+        assert!(parse_whoami_sid("\"S-1-5-18\"\r\n").is_err());
+        assert!(parse_whoami_sid("\"nt authority\\system\",\"S-1-5\"\r\n").is_err());
+        assert_eq!(
+            parse_whoami_sid("\"nt authority\\system\",\"S-1-5-18\"\r\n").unwrap(),
+            "S-1-5-18"
+        );
+    }
+
+    #[test]
+    fn verbatim_paths_allowed_but_wildcards_rejected() {
+        reject_wildcards(r"\\?\C:\Users\alex\keys\master.key").unwrap();
+        reject_wildcards(r"\\?\UNC\server\share\master.key").unwrap();
+        reject_wildcards(r"C:\Users\alex\keys\master.key").unwrap();
+        assert!(reject_wildcards(r"\\?\C:\keys\*").is_err());
+        assert!(reject_wildcards(r"\\?\C:\keys\m?ster.key").is_err());
+        assert!(reject_wildcards(r"C:\keys\*.key").is_err());
+        assert!(reject_wildcards(r"\\?\\\?\C:\x").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icacls_target_accepts_verbatim_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap().join("k.key");
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        super::win::icacls_target(&canonical).unwrap();
+        assert!(super::win::icacls_target(Path::new(r"\\?\C:\keys\*")).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_directories_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(verify_private_acl(dir.path()).is_err());
+        assert!(verify_private_acl(&dir.path().join("missing.key")).is_err());
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("k.key");
+            fs::write(&target, b"x").unwrap();
+            tighten_private_acl(&target).unwrap();
+            let link = dir.path().join("link.key");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(verify_private_acl(&link).is_err());
+            assert!(read_private_key(&link).is_err());
+        }
+    }
+
+    #[test]
+    fn absent_env_secret_is_none() {
+        assert!(env_secret("BULKHEAD_TEST_UNSET_7F2C9A1E").unwrap().is_none());
+    }
+
+    #[test]
+    fn tighten_then_verify_and_detect_permissive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.key");
+        fs::write(&path, b"x").unwrap();
+        tighten_private_acl(&path).unwrap();
+        verify_private_acl(&path).unwrap();
+        read_private_key(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let icacls = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| r"C:\Windows".into())
+                .join(r"System32\icacls.exe");
+            let out = std::process::Command::new(icacls)
+                .arg(&path)
+                .args(["/grant", "*S-1-5-32-545:(R)"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        assert!(verify_private_acl(&path).is_err());
+        assert!(read_private_key(&path).is_err());
+        read_public_key(&path).unwrap();
+    }
 }

@@ -85,7 +85,134 @@ fn private(path: &Path) {
             0o600
         );
     }
+    #[cfg(windows)]
+    {
+        assert_windows_owner_only_acl(path);
+    }
     assert!(path.is_file());
+}
+
+#[cfg(windows)]
+fn windows_system32(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe)
+}
+
+#[cfg(windows)]
+fn current_windows_sid() -> String {
+    let out = Command::new(windows_system32("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "whoami failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sid = stdout
+        .trim()
+        .rsplit(',')
+        .next()
+        .unwrap()
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+    sid
+}
+
+#[cfg(windows)]
+fn read_windows_sddl(path: &Path) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let sddl_path = tmp.path().join("acl.sddl");
+    let out = Command::new(windows_system32("icacls.exe"))
+        .arg(path)
+        .arg("/save")
+        .arg(&sddl_path)
+        .arg("/q")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "icacls /save failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = fs::read(&sddl_path).unwrap();
+    let text = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&u16s).unwrap()
+    } else if raw.len() >= 2 && raw[1] == 0 {
+        let u16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&u16s).unwrap()
+    } else {
+        String::from_utf8(raw).unwrap()
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("D:"))
+        .unwrap_or_else(|| panic!("no DACL line in SDDL for {}: {text:?}", path.display()))
+        .to_string()
+}
+
+#[cfg(windows)]
+fn assert_windows_owner_only_acl(path: &Path) {
+    let sid = current_windows_sid();
+    let dacl = read_windows_sddl(path);
+    let body = dacl.strip_prefix("D:").unwrap();
+    let first_ace = body
+        .find('(')
+        .unwrap_or_else(|| panic!("empty or null DACL for {}: {dacl}", path.display()));
+    let dacl_flags = &body[..first_ace];
+    assert!(
+        dacl_flags.contains('P'),
+        "DACL for {} must disable inheritance (missing P): {dacl}",
+        path.display()
+    );
+    let mut rest = &body[first_ace..];
+    let mut ace_count = 0usize;
+    while let Some(stripped) = rest.strip_prefix('(') {
+        let end = stripped
+            .find(')')
+            .unwrap_or_else(|| panic!("malformed ACE in {dacl}"));
+        let ace = &stripped[..end];
+        let parts: Vec<&str> = ace.split(';').collect();
+        assert_eq!(parts.len(), 6, "unexpected ACE format in {dacl}: {ace}");
+        assert_eq!(
+            parts[0],
+            "A",
+            "unexpected non-Allow ACE on {}: {dacl}",
+            path.display()
+        );
+        assert!(
+            !parts[1].contains("ID"),
+            "inherited ACE found on {}: {dacl}",
+            path.display()
+        );
+        assert_eq!(
+            parts[5],
+            sid,
+            "non-owner trustee {} has access on {}: {dacl}",
+            parts[5],
+            path.display()
+        );
+        ace_count += 1;
+        rest = &stripped[end + 1..];
+    }
+    assert!(
+        ace_count >= 1 && rest.is_empty(),
+        "unexpected DACL structure on {}: {dacl}",
+        path.display()
+    );
 }
 
 fn pipe(mut cmd: Command, value: &str) -> Output {
@@ -597,10 +724,185 @@ fn local_rotation_and_configuration_precedence() {
     let failed = invalid.output().unwrap();
     assert!(!failed.status.success());
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("bad-secret-material"));
-    success(
-        invalid
-            .args(["--master-key-b64", &key("next/master.key")])
-            .output()
-            .unwrap(),
+
+    // Secret key material must never be accepted via CLI flags (process argv leaks).
+    let leaked_sentinel = "argv-secret-sentinel-9f3c2a";
+    for args in [
+        vec!["--master-key-b64", leaked_sentinel, "audit", "verify"],
+        vec!["--master-key-old-b64", leaked_sentinel, "audit", "verify"],
+        vec!["--token-pepper-b64", leaked_sentinel, "audit", "verify"],
+        vec!["--token-pepper-old-b64", leaked_sentinel, "audit", "verify"],
+    ] {
+        let out = f.fail(&args);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(leaked_sentinel));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(leaked_sentinel));
+    }
+    for flag in [
+        "--master-key-b64",
+        "--master-key-old-b64",
+        "--token-pepper-b64",
+        "--token-pepper-old-b64",
+    ] {
+        let joined = format!("{flag}={leaked_sentinel}");
+        let out = f.fail(&[&joined, "audit", "verify"]);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(leaked_sentinel));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(leaked_sentinel));
+    }
+    let help = f.cmd().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for forbidden in [
+        "--master-key-b64",
+        "--master-key-old-b64",
+        "--token-pepper-b64",
+        "--token-pepper-old-b64",
+    ] {
+        assert!(
+            !help_text.contains(forbidden),
+            "help output must not advertise {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn overly_permissive_keyfile_is_rejected_fail_closed() {
+    let f = Fixture::new();
+    let manifest = json!({"version":1,"tenant":"demo","vault":"prod","targets":[{
+        "target":TARGET,"auth_secrets":{"api_token":"CF_TOKEN","account_id":"CF_ACCOUNT"},
+        "secrets":{"APP_KEY":"TEST_KEY"}
+    }]});
+    fs::write(f.0.path().join("m.json"), manifest.to_string()).unwrap();
+
+    let make_permissive = |path: &Path| {
+        #[cfg(windows)]
+        {
+            let out = Command::new(windows_system32("icacls.exe"))
+                .arg(path)
+                .args(["/grant", "*S-1-5-32-545:(R)"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "icacls grant failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    };
+
+    let restore_owner_only = |path: &Path| {
+        #[cfg(windows)]
+        {
+            let sid = current_windows_sid();
+            let grant = format!("*{sid}:(R,W,D)");
+            let out = Command::new(windows_system32("icacls.exe"))
+                .arg(path)
+                .args(["/inheritance:r", "/remove", "*S-1-5-32-545", "/grant:r", &grant])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "icacls restore failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+
+    // 1. Overly permissive master.key must fail closed.
+    let master = f.0.path().join("keys/master.key");
+    make_permissive(&master);
+    let err = f.fail(&["audit", "verify"]);
+    assert!(
+        !String::from_utf8_lossy(&err.stderr).is_empty(),
+        "expected diagnostic for permissive master.key"
     );
+
+    #[cfg(windows)]
+    {
+        // Re-enabled inheritance on master.key must also fail closed.
+        restore_owner_only(&master);
+        let out = Command::new(windows_system32("icacls.exe"))
+            .arg(&master)
+            .arg("/inheritance:e")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        f.fail(&["audit", "verify"]);
+    }
+    restore_owner_only(&master);
+    assert_eq!(f.ok(&["audit", "verify"])["valid"], true);
+
+    // 2. Overly permissive token_pepper.key must fail closed.
+    let pepper = f.0.path().join("keys/token_pepper.key");
+    make_permissive(&pepper);
+    f.fail(&["audit", "verify"]);
+    restore_owner_only(&pepper);
+    assert_eq!(f.ok(&["audit", "verify"])["valid"], true);
+
+    // 3. Overly permissive killswitch.ed25519 must fail closed.
+    let ks_key = f.0.path().join("keys/killswitch.ed25519");
+    make_permissive(&ks_key);
+    let ks_err = f.fail(&[
+        "killswitch",
+        "set",
+        "--level",
+        "0",
+        "--seq",
+        "1",
+        "--reason",
+        "test",
+        "--key",
+        "keys/killswitch.ed25519",
+    ]);
+    let ks_stderr = String::from_utf8_lossy(&ks_err.stderr);
+    assert!(
+        ks_stderr.contains("refusing to read key") || ks_stderr.contains("accessible"),
+        "expected permission diagnostic for killswitch key, got: {ks_stderr}"
+    );
+    restore_owner_only(&ks_key);
+    f.ok(&[
+        "killswitch",
+        "set",
+        "--level",
+        "0",
+        "--seq",
+        "1",
+        "--reason",
+        "test",
+        "--key",
+        "keys/killswitch.ed25519",
+    ]);
+
+    // 4. Overly permissive approver.ed25519 must fail closed.
+    let approver_key = f.0.path().join("keys/approver.ed25519");
+    make_permissive(&approver_key);
+    f.fail(&[
+        "approve",
+        "--manifest",
+        "m.json",
+        "--key",
+        "keys/approver.ed25519",
+        "--out",
+        "seal.json",
+    ]);
+    assert!(!f.0.path().join("seal.json").exists());
+    restore_owner_only(&approver_key);
+    f.ok(&[
+        "approve",
+        "--manifest",
+        "m.json",
+        "--key",
+        "keys/approver.ed25519",
+        "--out",
+        "seal.json",
+    ]);
 }
