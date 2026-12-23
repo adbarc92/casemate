@@ -165,12 +165,14 @@ impl SqliteStore {
             .map_err(storage_error)?;
         if let Some((seq, existing_signed)) = existing {
             let existing_seq = seq as u64;
-            if state.payload.seq < existing_seq
-                || (state.payload.seq == existing_seq && existing_signed != signed)
-            {
+            if state.payload.seq < existing_seq {
                 return Err(BulkheadError::KillSwitchActive(
-                    "kill switch sequence rollback or conflicting same-seq overwrite rejected"
-                        .into(),
+                    "kill switch sequence rollback rejected".into(),
+                ));
+            }
+            if state.payload.seq == existing_seq && existing_signed != signed {
+                return Err(BulkheadError::KillSwitchActive(
+                    "kill switch conflicting same-seq overwrite rejected".into(),
                 ));
             }
         }
