@@ -58,17 +58,20 @@ impl SecretOwner<'_> {
 }
 
 /// Master KEK ring: one primary key for new writes plus old keys accepted for decrypt/rewrap.
+/// Derived AEAD ciphers and the fingerprint subkey are cached once at construction so hot-path
+/// `encrypt`/`decrypt`/`fingerprint` calls avoid repeated HKDF + AES key-schedule expansion.
 pub struct VaultKeyring {
-    primary: Zeroizing<[u8; KEY_LEN]>,
     primary_key_id: String,
-    old_keys: BTreeMap<String, Zeroizing<[u8; KEY_LEN]>>,
+    primary_cipher: Aes256Gcm,
+    primary_fp_key: Zeroizing<[u8; KEY_LEN]>,
+    old_ciphers: BTreeMap<String, Aes256Gcm>,
 }
 
 impl fmt::Debug for VaultKeyring {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultKeyring")
             .field("primary_key_id", &self.primary_key_id)
-            .field("old_key_ids", &self.old_keys.keys().collect::<Vec<_>>())
+            .field("old_key_ids", &self.old_ciphers.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -191,10 +194,17 @@ impl VaultKeyring {
                 }
             }
         }
+        let primary_cipher = aead_cipher(&primary)?;
+        let primary_fp_key = derive_subkey(&primary, FINGERPRINT_KEY_INFO);
+        let mut old_ciphers = BTreeMap::new();
+        for (id, key) in &old_keys {
+            old_ciphers.insert(id.clone(), aead_cipher(key)?);
+        }
         Ok(Self {
-            primary,
             primary_key_id,
-            old_keys,
+            primary_cipher,
+            primary_fp_key,
+            old_ciphers,
         })
     }
 
@@ -202,19 +212,18 @@ impl VaultKeyring {
         &self.primary_key_id
     }
 
-    fn key_for_id(&self, key_id: &str) -> Result<&[u8; KEY_LEN]> {
+    fn cipher_for_id(&self, key_id: &str) -> Result<&Aes256Gcm> {
         if key_id == self.primary_key_id {
-            return Ok(&self.primary);
+            return Ok(&self.primary_cipher);
         }
-        self.old_keys
+        self.old_ciphers
             .get(key_id)
-            .map(|k| &**k)
             .ok_or_else(|| BulkheadError::CryptoError(format!("unknown vault key id '{key_id}'")))
     }
 
     pub fn encrypt(&self, owner: &SecretOwner<'_>, plaintext: &SecretBytes) -> Result<String> {
         owner.validate()?;
-        let cipher = aead_cipher(&self.primary)?;
+        let cipher = &self.primary_cipher;
         let mut nonce_bytes = [0u8; NONCE_LEN];
         OsRng
             .try_fill_bytes(&mut nonce_bytes)
@@ -244,8 +253,7 @@ impl VaultKeyring {
         owner: &SecretOwner<'_>,
         parsed: &ParsedCiphertext<'_>,
     ) -> Result<SecretBytes> {
-        let master = self.key_for_id(parsed.key_id)?;
-        let cipher = aead_cipher(master)?;
+        let cipher = self.cipher_for_id(parsed.key_id)?;
         let aad = build_aad(parsed.key_id, owner);
         let (nonce, sealed) = parsed.blob.split_at(NONCE_LEN);
         let plaintext = cipher
@@ -287,8 +295,7 @@ impl VaultKeyring {
     /// Keyed fingerprint `fp_v1_<16 hex>` under an HKDF subkey of the primary KEK.
     /// Fingerprints change when the primary key rotates.
     pub fn fingerprint(&self, secret: &SecretBytes) -> Result<String> {
-        let subkey = derive_subkey(&self.primary, FINGERPRINT_KEY_INFO);
-        let hex = hex::encode(hmac_sha256(&subkey, secret.expose_bytes()));
+        let hex = hex::encode(hmac_sha256(&self.primary_fp_key, secret.expose_bytes()));
         Ok(format!("{FINGERPRINT_PREFIX}{}", &hex[..16]))
     }
 }
@@ -512,13 +519,13 @@ mod tests {
         assert!(VaultKeyring::new([0u8; 32], vec![]).is_err());
         assert!(VaultKeyring::new(K1, vec![[0u8; 32]]).is_err());
         let r = VaultKeyring::new(K1, vec![K1, K2, K2]).unwrap();
-        assert_eq!(r.old_keys.len(), 1);
+        assert_eq!(r.old_ciphers.len(), 1);
 
         let p = STANDARD.encode(K1);
         let o = format!("{},{}", STANDARD.encode(K2), STANDARD.encode([0x33u8; 32]));
         let r = VaultKeyring::from_base64(&p, Some(&o)).unwrap();
         assert_eq!(r.primary_key_id(), vault_key_id(&K1));
-        assert_eq!(r.old_keys.len(), 2);
+        assert_eq!(r.old_ciphers.len(), 2);
         assert!(VaultKeyring::from_base64(&p, None).is_ok());
         assert!(VaultKeyring::from_base64(&p, Some("")).is_ok());
         assert!(VaultKeyring::from_base64("%%%", None).is_err());

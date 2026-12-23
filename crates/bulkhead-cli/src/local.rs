@@ -159,19 +159,20 @@ pub fn bootstrap(
         .map(|e| e.tenant)
         .collect();
     tenants.insert(tenant.to_owned());
+    let now = Utc::now();
     for name in tenants {
         if store
             .list_tokens(&name)?
             .iter()
-            .any(|t| t.role == Role::Admin)
+            .any(|t| t.role == Role::Admin && t.revoked_at.is_none() && t.expires_at > now)
         {
             return Ok(());
         }
     }
     let file = keys::stage(path, false)?;
-    let (meta, token) = state.bootstrap_admin_token(tenant, vault, 86400, Utc::now())?;
+    let (meta, token) = state.bootstrap_admin_token(tenant, vault, 86400, now)?;
     if let Err(err) = keys::publish(file, path, token.as_bytes(), false) {
-        store.revoke_token(&meta.token_id, Utc::now())?;
+        let _ = store.revoke_token(&meta.token_id, Utc::now());
         return Err(err);
     }
     Ok(())

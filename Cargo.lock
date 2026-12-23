@@ -318,6 +318,7 @@ dependencies = [
  "aho-corasick",
  "base64 0.22.1",
  "bulkhead-core",
+ "chrono",
  "hex",
  "regex",
  "reqwest",
@@ -331,14 +332,18 @@ name = "bulkhead-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bulkhead-adapters",
  "bulkhead-core",
  "bulkhead-crypto",
  "bulkhead-guard",
  "bulkhead-store",
  "chrono",
+ "ed25519-dalek",
+ "hex",
  "http",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -354,7 +359,6 @@ name = "bulkhead-store"
 version = "0.1.0"
 dependencies = [
  "bulkhead-core",
- "bulkhead-crypto",
  "chrono",
  "hex",
  "rusqlite",

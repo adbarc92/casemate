@@ -147,6 +147,33 @@ fn validate_manifest(manifest: &SyncManifest) -> Result<Vec<TargetRef>> {
                 target.scheme()
             )));
         }
+        match target.scheme() {
+            "cf-pages" => {
+                if !matches!(spec.environment.as_str(), "production" | "preview") {
+                    return Err(BulkheadError::InvalidInput(format!(
+                        "cf-pages target '{}' requires environment 'production' or 'preview'",
+                        spec.target
+                    )));
+                }
+            }
+            "cf-worker" | "fly" => {
+                if spec.environment != "production" {
+                    return Err(BulkheadError::InvalidInput(format!(
+                        "{} target '{}' only supports environment 'production'",
+                        target.scheme(),
+                        spec.target
+                    )));
+                }
+                if !spec.plain_vars.is_empty() {
+                    return Err(BulkheadError::InvalidInput(format!(
+                        "{} target '{}' does not support plain_vars",
+                        target.scheme(),
+                        spec.target
+                    )));
+                }
+            }
+            _ => {}
+        }
         if !seen.insert((spec.target.as_str(), spec.environment.as_str())) {
             return Err(BulkheadError::InvalidInput(format!(
                 "duplicate target '{}' environment '{}'",
@@ -1046,7 +1073,12 @@ impl BrokerState {
                 secret_names: names,
                 secret_fingerprints: vec![rec.meta.fingerprint.clone()],
                 jti,
-                outcome: if outcome.is_ok() { "ok" } else { "error" }.into(),
+                outcome: match &outcome {
+                    Ok(resp) if resp.status < 400 => "ok",
+                    Ok(_) => "upstream_error",
+                    Err(_) => "error",
+                }
+                .into(),
                 detail: truncate(&detail),
             },
             now,

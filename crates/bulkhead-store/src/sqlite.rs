@@ -242,7 +242,7 @@ impl SqliteStore {
             )
             .optional()
             .map_err(storage_error)?;
-        if let Some((version, created, pin, previous_targets)) = existing {
+        let expected_version = if let Some((version, created, pin, previous_targets)) = existing {
             // Compare actual bindings too, in case the caller passed a stale pin.
             if !resupplied_secret
                 && (pin != record.destination_pin_hash
@@ -250,11 +250,18 @@ impl SqliteStore {
             {
                 return Err(BulkheadError::DestinationPinRequired(meta.name));
             }
-            meta.version = version + 1;
             meta.created_at = created;
+            version + 1
         } else {
-            meta.version = 1;
+            1
+        };
+        if resupplied_secret && record.meta.version > 0 && record.meta.version != expected_version {
+            return Err(BulkheadError::StorageError(format!(
+                "concurrent secret version conflict: expected version {expected_version}, got {}",
+                record.meta.version
+            )));
         }
+        meta.version = expected_version;
         tx.execute(
             "INSERT INTO secrets (tenant, vault, name, version, ciphertext, fingerprint,
                 allowed_targets_json, destination_pin_hash, created_at, rotated_at)

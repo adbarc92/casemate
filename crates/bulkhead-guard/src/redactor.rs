@@ -9,12 +9,12 @@
 //! Match spans are unioned before replacement, so overlapping secrets (the tail of one
 //! being the head of another) are fully covered rather than partially leaked.
 
-use aho_corasick::{AhoCorasick, Input, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use bulkhead_core::SecretString;
 use regex::bytes::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use zeroize::Zeroizing;
@@ -72,23 +72,35 @@ impl fmt::Debug for Redactor {
 impl Redactor {
     pub fn from_secrets(secrets: &[&SecretString]) -> Self {
         let mut patterns: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
         for secret in secrets {
             if secret.len() < MIN_SECRET_LEN {
                 continue;
             }
             for variant in encoded_variants(secret.expose()) {
-                push_unique(&mut patterns, variant);
+                if !variant.is_empty() && seen.insert((*variant).clone()) {
+                    patterns.push(variant);
+                }
             }
         }
+        // Clear temporary dedup set promptly.
+        seen.clear();
 
         let max_pattern_len = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
         let (automaton, build_failed) = if patterns.is_empty() {
             (None, false)
         } else {
+            // Standard + DFA enables single-pass `find_overlapping_iter` in strict O(N) time
+            // without restarting the automaton at `m.start() + 1` on every match.
             match AhoCorasick::builder()
-                .match_kind(MatchKind::LeftmostLongest)
+                .match_kind(MatchKind::Standard)
+                .kind(Some(AhoCorasickKind::DFA))
                 .build(patterns.iter().map(|p| p.as_slice()))
-            {
+                .or_else(|_| {
+                    AhoCorasick::builder()
+                        .match_kind(MatchKind::Standard)
+                        .build(patterns.iter().map(|p| p.as_slice()))
+                }) {
                 Ok(ac) => (Some(ac), false),
                 Err(_) => (None, true),
             }
@@ -161,17 +173,8 @@ impl Redactor {
     fn find_intervals(&self, hay: &[u8]) -> Vec<(usize, usize)> {
         let mut spans = Vec::new();
         if let Some(ac) = &self.inner.automaton {
-            // Restart one byte past each match start so overlapping patterns are all seen;
-            // leftmost-longest alone would skip a match beginning inside an earlier one.
-            let mut pos = 0;
-            while pos < hay.len() {
-                match ac.find(Input::new(hay).range(pos..)) {
-                    Some(m) => {
-                        spans.push((m.start(), m.end()));
-                        pos = m.start() + 1;
-                    }
-                    None => break,
-                }
+            for m in ac.find_overlapping_iter(hay) {
+                spans.push((m.start(), m.end()));
             }
         }
         for m in generic_tokens().find_iter(hay) {
@@ -311,12 +314,7 @@ impl StreamRedactor<'_> {
     }
 }
 
-fn push_unique(patterns: &mut Vec<Zeroizing<Vec<u8>>>, candidate: Zeroizing<Vec<u8>>) {
-    if candidate.is_empty() || patterns.iter().any(|p| **p == *candidate) {
-        return;
-    }
-    patterns.push(candidate);
-}
+
 
 fn encoded_variants(raw: &str) -> Vec<Zeroizing<Vec<u8>>> {
     let bytes = raw.as_bytes();

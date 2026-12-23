@@ -171,6 +171,7 @@ pub struct NewAuditEvent {
 
 /// Declarative multi-target deployment manifest (zero secret values).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncManifest {
     pub version: u32,
     pub tenant: String,
@@ -179,6 +180,7 @@ pub struct SyncManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncTargetSpec {
     /// e.g., `cf-pages:cutcard`, `cf-worker:openbarclay-gateway`, `fly:my-app`
     pub target: String,

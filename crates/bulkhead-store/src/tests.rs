@@ -85,7 +85,7 @@ fn secret() -> StoredSecretRecord {
             tenant: "one".into(),
             vault: "prod".into(),
             name: "API_KEY".into(),
-            version: 999,
+            version: 1,
             fingerprint: "fp_v1_1234567890abcdef".into(),
             allowed_targets: vec!["fly:app".into()],
             created_at: now(),
@@ -138,6 +138,13 @@ fn secret_lifecycle_enforces_destination_pins_and_isolation() {
         ));
     }
     assert_eq!(db.list_all_secret_records().unwrap(), [update]);
+    let mut stale = moved.clone();
+    stale.meta.version = 999;
+    assert!(matches!(
+        db.upsert_secret(&stale, true),
+        Err(BulkheadError::StorageError(_))
+    ));
+    moved.meta.version = 3;
     moved.ciphertext = "fresh".into();
     moved.meta = db.upsert_secret(&moved, true).unwrap();
     assert_eq!(moved.meta.version, 3);
