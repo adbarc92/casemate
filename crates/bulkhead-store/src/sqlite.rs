@@ -1,0 +1,391 @@
+use bulkhead_core::{
+    canonical_json_bytes, validate_slug, Action, BulkheadError, Result, Role, SecretMeta,
+    SecretName, SignedKillSwitch, StoredSecretRecord, TargetRef, TokenMeta,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{params, types::Type, Connection, OptionalExtension, Row, TransactionBehavior};
+use serde::de::DeserializeOwned;
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
+
+/// One serialized connection. SQLite transactions also coordinate independent stores.
+pub struct SqliteStore {
+    connection: Mutex<Connection>,
+}
+
+pub(crate) fn storage_error(e: impl std::fmt::Display) -> BulkheadError {
+    BulkheadError::StorageError(e.to_string())
+}
+
+pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
+    // Fixed precision and one timezone allow indexed text comparisons at expiry.
+    time.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_time(value: &str, index: usize) -> rusqlite::Result<DateTime<Utc>> {
+    value
+        .parse()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
+}
+
+fn time_column(row: &Row<'_>, index: usize) -> rusqlite::Result<DateTime<Utc>> {
+    parse_time(&row.get::<_, String>(index)?, index)
+}
+
+pub(crate) fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(&row.get::<_, String>(index)?)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
+}
+
+pub(crate) fn collect_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    bindings: impl rusqlite::Params,
+    decode: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    conn.prepare(sql)
+        .map_err(storage_error)?
+        .query_map(bindings, decode)
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(storage_error)
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::configure(Connection::open(path).map_err(storage_error)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::configure(Connection::open_in_memory().map_err(storage_error)?)
+    }
+
+    fn configure(mut conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(storage_error)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        tx.execute_batch(include_str!("schema.sql"))
+            .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(Self {
+            connection: Mutex::new(conn),
+        })
+    }
+
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.connection
+            .lock()
+            .map_err(|_| storage_error("store mutex poisoned"))
+    }
+
+    pub fn consume_jti(
+        &self,
+        jti: &str,
+        tenant: &str,
+        action: Action,
+        target: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.lock()?
+            .execute(
+                "INSERT INTO consumed_jti (jti, tenant, action, target, consumed_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    jti,
+                    tenant,
+                    action.as_str(),
+                    target,
+                    timestamp(now),
+                    timestamp(expires_at)
+                ],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(code, _)
+                    if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY =>
+                {
+                    BulkheadError::ReplayDetected(jti.into())
+                }
+                _ => storage_error(e),
+            })?;
+        Ok(())
+    }
+
+    pub fn prune_expired_jtis(&self, now: DateTime<Utc>) -> Result<usize> {
+        self.lock()?
+            .execute(
+                "DELETE FROM consumed_jti WHERE expires_at <= ?1",
+                [timestamp(now)],
+            )
+            .map_err(storage_error)
+    }
+
+    pub fn get_killswitch(&self) -> Result<Option<SignedKillSwitch>> {
+        self.lock()?
+            .query_row(
+                "SELECT signed_json FROM killswitch_state WHERE id = 1",
+                [],
+                |row| json_column(row, 0),
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    pub fn save_killswitch(&self, state: &SignedKillSwitch, now: DateTime<Utc>) -> Result<()> {
+        let value = serde_json::to_value(state).map_err(storage_error)?;
+        let signed = String::from_utf8(canonical_json_bytes(&value)?).map_err(storage_error)?;
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        // SQLite INTEGER is signed. Preserve all 64 bits and compare as unsigned in Rust.
+        let existing = tx
+            .query_row("SELECT seq FROM killswitch_state WHERE id = 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .map_err(storage_error)?;
+        if existing.is_some_and(|seq| state.payload.seq < seq as u64) {
+            return Err(BulkheadError::KillSwitchActive(
+                "kill switch sequence rollback rejected".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO killswitch_state (id, seq, signed_json, updated_at) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, signed_json=excluded.signed_json,
+                 updated_at=excluded.updated_at",
+            params![state.payload.seq as i64, signed, timestamp(now)],
+        )
+        .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)
+    }
+}
+
+fn secret_meta(row: &Row<'_>) -> rusqlite::Result<SecretMeta> {
+    Ok(SecretMeta {
+        tenant: row.get(0)?,
+        vault: row.get(1)?,
+        name: row.get(2)?,
+        version: row.get(3)?,
+        fingerprint: row.get(4)?,
+        allowed_targets: json_column(row, 5)?,
+        created_at: time_column(row, 6)?,
+        rotated_at: time_column(row, 7)?,
+    })
+}
+
+fn secret_record(row: &Row<'_>) -> rusqlite::Result<StoredSecretRecord> {
+    Ok(StoredSecretRecord {
+        meta: secret_meta(row)?,
+        ciphertext: row.get(8)?,
+        destination_pin_hash: row.get(9)?,
+    })
+}
+
+impl SqliteStore {
+    pub fn upsert_secret(
+        &self,
+        record: &StoredSecretRecord,
+        resupplied_secret: bool,
+    ) -> Result<SecretMeta> {
+        let mut meta = record.meta.clone();
+        validate_slug(&meta.tenant, "tenant")?;
+        validate_slug(&meta.vault, "vault")?;
+        SecretName::parse(&meta.name)?;
+        for target in &meta.allowed_targets {
+            TargetRef::parse(target)?;
+        }
+        let targets = serde_json::to_string(&meta.allowed_targets).map_err(storage_error)?;
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        let existing = tx
+            .query_row(
+                "SELECT version, created_at, destination_pin_hash, allowed_targets_json
+             FROM secrets WHERE tenant=?1 AND vault=?2 AND name=?3",
+                params![meta.tenant, meta.vault, meta.name],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        time_column(row, 1)?,
+                        row.get::<_, String>(2)?,
+                        json_column::<BTreeSet<String>>(row, 3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some((version, created, pin, previous_targets)) = existing {
+            // Compare actual bindings too, in case the caller passed a stale pin.
+            if !resupplied_secret
+                && (pin != record.destination_pin_hash
+                    || previous_targets != meta.allowed_targets.iter().cloned().collect())
+            {
+                return Err(BulkheadError::DestinationPinRequired(meta.name));
+            }
+            meta.version = version + 1;
+            meta.created_at = created;
+        } else {
+            meta.version = 1;
+        }
+        tx.execute(
+            "INSERT INTO secrets (tenant, vault, name, version, ciphertext, fingerprint,
+                allowed_targets_json, destination_pin_hash, created_at, rotated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(tenant, vault, name) DO UPDATE SET
+                version=excluded.version, ciphertext=excluded.ciphertext, fingerprint=excluded.fingerprint,
+                allowed_targets_json=excluded.allowed_targets_json,
+                destination_pin_hash=excluded.destination_pin_hash, rotated_at=excluded.rotated_at",
+            params![meta.tenant, meta.vault, meta.name, meta.version, record.ciphertext,
+                meta.fingerprint, targets, record.destination_pin_hash, timestamp(meta.created_at),
+                timestamp(meta.rotated_at)],
+        ).map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        Ok(meta)
+    }
+
+    /// Broker-only lookup of an encrypted record.
+    pub fn get_secret_record(
+        &self,
+        tenant: &str,
+        vault: &str,
+        name: &str,
+    ) -> Result<StoredSecretRecord> {
+        self.lock()?.query_row(
+            "SELECT tenant, vault, name, version, fingerprint, allowed_targets_json, created_at,
+                rotated_at, ciphertext, destination_pin_hash
+             FROM secrets WHERE tenant=?1 AND vault=?2 AND name=?3",
+            [tenant, vault, name], secret_record,
+        ).optional().map_err(storage_error)?.ok_or_else(|| BulkheadError::NotFound(name.into()))
+    }
+
+    pub fn list_secrets(&self, tenant: &str, vault: &str) -> Result<Vec<SecretMeta>> {
+        collect_rows(&*self.lock()?,
+            "SELECT tenant, vault, name, version, fingerprint, allowed_targets_json, created_at, rotated_at
+             FROM secrets WHERE tenant=?1 AND vault=?2 ORDER BY name",
+            [tenant, vault], secret_meta)
+    }
+
+    pub fn delete_secret(&self, tenant: &str, vault: &str, name: &str) -> Result<bool> {
+        self.lock()?
+            .execute(
+                "DELETE FROM secrets WHERE tenant=?1 AND vault=?2 AND name=?3",
+                [tenant, vault, name],
+            )
+            .map(|n| n > 0)
+            .map_err(storage_error)
+    }
+
+    /// Internal maintenance only. These records contain ciphertext and destination pins.
+    pub fn list_all_secret_records(&self) -> Result<Vec<StoredSecretRecord>> {
+        collect_rows(
+            &*self.lock()?,
+            "SELECT tenant, vault, name, version, fingerprint, allowed_targets_json, created_at,
+                rotated_at, ciphertext, destination_pin_hash
+             FROM secrets ORDER BY tenant, vault, name",
+            [],
+            secret_record,
+        )
+    }
+}
+
+fn token_meta(row: &Row<'_>) -> rusqlite::Result<TokenMeta> {
+    let role: String = row.get(1)?;
+    Ok(TokenMeta {
+        token_id: row.get(0)?,
+        role: match role.as_str() {
+            "admin" => Role::Admin,
+            "agent" => Role::Agent,
+            "approver" => Role::Approver,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        tenant: row.get(2)?,
+        vault: row.get(3)?,
+        allowed_actions: json_column(row, 4)?,
+        allowed_targets: json_column(row, 5)?,
+        created_at: time_column(row, 6)?,
+        expires_at: time_column(row, 7)?,
+        revoked_at: row
+            .get::<_, Option<String>>(8)?
+            .map(|s| parse_time(&s, 8))
+            .transpose()?,
+    })
+}
+
+impl SqliteStore {
+    pub fn insert_token(&self, meta: &TokenMeta, token_hash: &str) -> Result<()> {
+        let role = match meta.role {
+            Role::Admin => "admin",
+            Role::Agent => "agent",
+            Role::Approver => "approver",
+        };
+        self.lock()?.execute(
+            "INSERT INTO tokens (token_id, token_hash, role, tenant, vault, allowed_actions_json,
+                allowed_targets_json, created_at, expires_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![meta.token_id, token_hash, role, meta.tenant, meta.vault,
+                serde_json::to_string(&meta.allowed_actions).map_err(storage_error)?,
+                serde_json::to_string(&meta.allowed_targets).map_err(storage_error)?,
+                timestamp(meta.created_at), timestamp(meta.expires_at), meta.revoked_at.map(timestamp)],
+        ).map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub fn get_token_with_hash(&self, token_id: &str) -> Result<Option<(TokenMeta, String)>> {
+        self.lock()?
+            .query_row(
+                "SELECT token_id, role, tenant, vault, allowed_actions_json, allowed_targets_json,
+                created_at, expires_at, revoked_at, token_hash FROM tokens WHERE token_id=?1",
+                [token_id],
+                |row| Ok((token_meta(row)?, row.get(9)?)),
+            )
+            .optional()
+            .map_err(storage_error)
+    }
+
+    pub fn update_token_hash(&self, token_id: &str, new_hash: &str) -> Result<()> {
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE tokens SET token_hash=?1 WHERE token_id=?2",
+                [new_hash, token_id],
+            )
+            .map_err(storage_error)?;
+        if changed == 0 {
+            return Err(BulkheadError::NotFound(token_id.into()));
+        }
+        Ok(())
+    }
+
+    pub fn revoke_token(&self, token_id: &str, now: DateTime<Utc>) -> Result<bool> {
+        self.lock()?
+            .execute(
+                "UPDATE tokens SET revoked_at=?1 WHERE token_id=?2 AND revoked_at IS NULL",
+                params![timestamp(now), token_id],
+            )
+            .map(|n| n > 0)
+            .map_err(storage_error)
+    }
+
+    pub fn list_tokens(&self, tenant: &str) -> Result<Vec<TokenMeta>> {
+        collect_rows(
+            &*self.lock()?,
+            "SELECT token_id, role, tenant, vault, allowed_actions_json, allowed_targets_json,
+                created_at, expires_at, revoked_at FROM tokens WHERE tenant=?1 ORDER BY token_id",
+            [tenant],
+            token_meta,
+        )
+    }
+}
