@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 bulkhead-core = { path = "../bulkhead-core" }
 base64.workspace = true
 chrono.workspace = true

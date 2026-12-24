@@ -328,6 +328,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "bulkhead-lease"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "bulkhead-core",
+ "chrono",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "bulkhead-mcp"
+version = "0.1.0"
+dependencies = [
+ "bulkhead-core",
+ "bulkhead-guard",
+ "bulkhead-lease",
+ "bulkhead-packs",
+ "chrono",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "bulkhead-packs"
+version = "0.1.0"
+dependencies = [
+ "bulkhead-core",
+ "bulkhead-guard",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+ "url",
+]
+
+[[package]]
 name = "bulkhead-server"
 version = "0.1.0"
 dependencies = [
