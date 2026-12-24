@@ -15,6 +15,9 @@ bulkhead-store = { path = "../bulkhead-store" }
 bulkhead-guard = { path = "../bulkhead-guard" }
 bulkhead-adapters = { path = "../bulkhead-adapters" }
 bulkhead-server = { path = "../bulkhead-server" }
+bulkhead-lease = { path = "../bulkhead-lease" }
+bulkhead-packs = { path = "../bulkhead-packs" }
+bulkhead-mcp = { path = "../bulkhead-mcp" }
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true

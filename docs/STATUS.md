@@ -1,28 +1,24 @@
 # Bulkhead — Repo Status
 
-**Branch:** `feat/bulkhead-v1` | **Status:** v0.1.0 complete, 161/161 tests green, release binary built
+**Branch:** `feat/bulkhead-v1` | **Status:** v2.0.0 core shipped (10-crate workspace), **193/193 tests green**, release binary built
 
 ## What Shipped
-Platform-agnostic, write-only Agent Secrets & Capability Broker in Rust (7-crate workspace, Apache-2.0, zero paywalls, zero MITM Root CA):
-- **`bulkhead-core`** — `SecretBytes`/`SecretString` (`Zeroizing`, no `Serialize`), strict `CanonicalHost`/`HostPattern`/`CanonicalPath`, duplicate-key-rejecting RFC 8785 canonical JSON, `#[serde(deny_unknown_fields)]` sync manifests.
-- **`bulkhead-crypto`** — `#![forbid(unsafe_code)]`, owner-bound v2 `AES-256-GCM` AEAD with cached HKDF subkeys & online key rotation (`old_ciphers` + `rewrap`), zero legacy v1 fallback, HKDF-peppered constant-time bearer tokens (`NO_ROW_HASH`), asymmetric Ed25519 approval seals, Ed25519-signed kill switch, compile-time zero-`std::env` invariant test.
-- **`bulkhead-store`** — SQLite WAL (`rusqlite` bundled) `StorageBackend`, write-only secrets + destination-hijack pinning + optimistic version concurrency check, atomic `PRIMARY KEY` single-use `jti` replay protection, SHA-256 hash-chained value-free audit ledger, anti-rollback & same-seq conflict-rejecting kill-switch store.
-- **`bulkhead-guard`** — Single-pass DFA Aho-Corasick streaming multi-encoding overlap redactor (raw, hex, base64/base64url, UTF-16LE base64, URL/double-URL, JSON/HTML, head/tail fragments, generic provider tokens; UTF-8 safe & bounded carry), DNS-pinned fail-closed IPv4/IPv6/CGNAT/metadata/RFC2765/NAT64 SSRF egress guard, default-deny policy engine.
-- **`bulkhead-adapters`** — Direct HTTPS Cloudflare Pages (`secret_text` + `plain_text`), Cloudflare Workers, Fly GraphQL, and zero-MITM typed `HttpCapabilityAdapter` (strips `Accept-Encoding`/method-override headers & `_method` query, refuses compressed upstream responses fail-closed, scrubs response headers & body).
-- **`bulkhead-server`** — Async Axum HTTP service (`#![deny(unsafe_code)]`), constant-time bearer auth, duplicate-key-rejecting `StrictJson`, `RLIMIT_CORE=0` on Unix, full `/v1/*` API + `/healthz`.
-- **`bulkhead-cli`** — Single cross-platform binary (`init`, `serve`, `health`, `secret`, `token`, `approve`, `sync`, `call`, `audit`, `killswitch`) with owner-only Windows NTFS ACL hardening (`icacls` SDDL verification, fail-closed on permissive ACLs/inheritance/symlinks), Unix `0600` enforcement, env/keyfile-only secret key loading (CLI `--master-key-*`/`--token-pepper-*` flags removed with scrubbed diagnostics) + hardened non-root `Dockerfile` / `docker-compose.yml` + 9-target `examples/eleuteria-pages.manifest.toml`.
+Platform-agnostic **Agent Custody & Delegated Authority Broker** in Rust (10-crate workspace, Apache-2.0, zero paywalls, zero system MITM Root CA, `#![forbid(unsafe_code)]` across crypto/lease/packs/mcp/cli):
+
+### v2 Core Protocol & Runtimes (`docs/ARCHITECTURE-V2.md`, `docs/ADR-0001-v2-action-leases.md`)
+- **`bulkhead-lease`** — Structurally attenuatable Ed25519 **Action Leases** (monotonic offline delegation narrowing ops/resources/max_calls/TTL/delegable, anti-splice block digests), stateful `LeaseEvaluator`, broker-owned canonical `ApprovalDigest` (zero untrusted agent prose), Ed25519-signed tamper-evident **Receipt Chain** + independent truncation-detecting `ReceiptCheckpoint`, and cross-platform `CustodyBackend`/`ApprovalVerifier` traits (`NT SERVICE\bulkhead` descriptor + honest `SameUidFallback`).
+- **`bulkhead-packs`** — Strict `#[serde(deny_unknown_fields)]` declarative **Capability Packs** (`AuditedRegistry` / `LocalCompiled`), literal owner-bound HTTPS origin pinning, **positive JSON response projection** with capability-URL/credential-field rejection + `bulkhead-guard` scrubbing, deterministic **OpenAPI 3.x → fail-closed pack compiler**, and reviewed built-in packs (GitHub, Cloudflare, Private SaaS).
+- **`bulkhead-mcp`** — Zero-ambient-authority **MCP JSON-RPC 2.0 `stdio` server** (`initialize`, `tools/list`, `tools/call` with lease enforcement, step-up gating, positive projection, and signed receipts), **AWS `credential_process`** Derived-Disclosed provider (zero listening TCP port), opt-in legacy **`RootDisclosed` pinned runner** (hard-refuses shells/`-c`/`-e` interpreters, strips env, scrubs stdout/stderr), and **`bulkhead adopt`** 60-second `.env`/`mcp.json` scanner & posture scorer.
+- **`bulkhead-cli` (v2 subcommands)** — `adopt`, `pack compile|builtin`, `lease digest|verify`, `receipt verify`, `run` alongside all v1 commands (`init`, `serve`, `health`, `secret`, `token`, `approve`, `sync`, `call`, `audit`, `killswitch`).
+
+### v1 Hardened Foundation (161/161 tests preserved)
+- **`bulkhead-core`**, **`bulkhead-crypto`** (AES-256-GCM AEAD @ 689k ops/s, Ed25519 seals & kill switch), **`bulkhead-store`** (SQLite WAL, hash-chained audit, atomic `jti`), **`bulkhead-guard`** (378 MB/s multi-encoding DFA streaming redactor, DNS-pinned SSRF egress guard), **`bulkhead-adapters`** (Cloudflare/Fly/HTTP capability), **`bulkhead-server`** (Axum `/v1/*`).
 
 ## Verification Evidence
-- **Release binary (`2026-12-24`, from `90a1a61`):** `cargo clean -p bulkhead-cli --release && cargo build --release` → `target/release/bulkhead.exe` (`8,093,696` bytes, SHA-256 `470DF32B408F2D208764771864D93D4508F826E518E034D1B9DF31D187A7EE97`). Smoke checks passed (`--version` = `bulkhead 0.1.0`, `init` owner-only NTFS ACL hardening + fail-closed inherited-DACL check, `audit verify` = `valid: true`, `secret list` = `[]`).
-- **Tests:** `161 passed; 0 failed` (`core`: 3, `crypto`: 54, `store`: 9, `guard`: 40, `adapters`: 11, `server`: 14 incl. 6 red-team + 1 perf oracle, `cli`: 19 unit + 11 binary E2E).
-- **Cross-family reviews:** Every crate independently reviewed across Claude Opus 5.5 and GPT-6.3-Astra; verified High/Medium findings fixed (compressed-response redaction bypass, UTF-8/bounded streaming carry, concurrent rotation version conflict, same-seq kill-switch conflict, manifest `deny_unknown_fields`, active-only admin bootstrap, symlink/non-regular file rejection, SDDL alias/flag/rights validation, `\\?\` verbatim path handling, and publish cleanup error propagation).
-- **Neon `perf-audit` (`--release`):**
-  - Vault v2 AEAD round-trip: `384,941` → **`689,284 ops/sec`** (`1.79×`)
-  - Streaming redactor (50 secrets, 10 MiB / 4 KiB chunks): `336.67` → **`378.04 MB/s`** (`26.45 ms`)
-  - Ed25519 approval verify: **`22,502–27,986 ops/sec`**
-  - SQLite WAL hash-chained audit (500 appends + full verify): **`10.89–14.71 ms`**
+- **Release binary (`2026-12-24`):** `cargo build --release` → `target/release/bulkhead.exe` (`8,506,880` bytes, SHA-256 `6F41EF95B175C061FD9F8DF725E0CEBA462A01EE874B33A6805B0D0674ED365F`).
+- **Tests:** **`193 passed; 0 failed`** (`core`: 3, `crypto`: 54, `store`: 9, `guard`: 40, `adapters`: 11, `server`: 14 incl. 6 red-team + 1 perf oracle, `lease`: 9, `packs`: 10, `mcp`: 9, `cli`: 19 unit + 11 v1 E2E + 4 frozen v2 Red E2E oracle).
+- **Cross-family review:** v2 architecture converged across 3 rounds of GPT-6.3-Astra ↔ Claude Opus 5.5 adversarial critique; v2 crates implemented with GPT-6.3-Astra + Neon and reviewed/verified by Neon against frozen Red tests.
 
-## Open / Next Owner Actions (Tier 2)
-1. Run `bulkhead init --out-dir <private-dir>` to mint live keys (`approver.ed25519` stays owner-only).
-2. Load Eleuteria secrets via stdin (`bulkhead secret set ...`) and run `bulkhead sync --manifest examples/eleuteria-pages.manifest.toml --dry-run` → `bulkhead approve` → live sync.
-3. Optional follow-up outside this repo: patch the 3 Critical bugs in `llm-suite/tools/desk-runner/` if keeping the legacy PowerShell runner active.
+## Open / Next Owner Actions (Tier 2 & v2.1)
+1. **Tier 2 live setup:** Run `bulkhead init --out-dir <private-dir>`, pipe live keys via stdin, and run `bulkhead adopt --dir <repo>` on your active workspaces.
+2. **v2.1 fast-follows:** Live HTTP `PackExecutor` wiring + `NT SERVICE\bulkhead` Windows service installer + User-Session Windows Hello companion + macOS Secure Enclave/Touch ID.

@@ -6,6 +6,7 @@ mod keys;
 mod local;
 mod manifest;
 mod remote;
+mod v2;
 
 use anyhow::Result;
 use clap::Parser;

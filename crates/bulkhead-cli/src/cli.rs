@@ -152,6 +152,34 @@ pub enum Command {
     /// Inspect or sign a kill-switch update.
     #[command(subcommand)]
     Killswitch(Killswitch),
+    /// Scan a workspace (.env, mcp.json) and generate a zero-transcript migration plan.
+    Adopt {
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Compile OpenAPI specs into fail-closed capability packs or inspect built-in packs.
+    #[command(subcommand)]
+    Pack(PackCmd),
+    /// Render canonical approval digests or verify attenuatable Ed25519 Action Leases.
+    #[command(subcommand)]
+    Lease(LeaseCmd),
+    /// Verify Ed25519-signed receipt chains and independent truncation checkpoints.
+    #[command(subcommand)]
+    Receipt(ReceiptCmd),
+    /// Opt-in legacy RootDisclosed pinned runner with multi-encoding stdout/stderr redaction.
+    Run {
+        /// Explicit opt-in acknowledging RootDisclosed (accident-proof only) semantics.
+        #[arg(long)]
+        root_disclosed_opt_in: bool,
+        #[arg(long)]
+        exe: PathBuf,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        #[arg(long = "allow-env")]
+        allow_env: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -235,4 +263,51 @@ pub enum Killswitch {
         key: PathBuf,
     },
     Status,
+}
+
+#[derive(Subcommand)]
+pub enum PackCmd {
+    /// Deterministically compile an OpenAPI 3.x JSON file into a fail-closed TOML capability pack.
+    Compile {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        openapi: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Print a reviewed built-in AuditedRegistry pack (github, cloudflare, saas).
+    Builtin {
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LeaseCmd {
+    /// Render the canonical broker-owned approval digest for a LeaseSpec JSON file.
+    Digest {
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    /// Verify a SignedLease JSON file against a trusted owner Ed25519 public key.
+    Verify {
+        #[arg(long)]
+        lease: PathBuf,
+        #[arg(long)]
+        owner_pubkey_b64: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ReceiptCmd {
+    /// Verify an Ed25519-signed receipt chain JSON file (and optional checkpoint).
+    Verify {
+        #[arg(long)]
+        receipts: PathBuf,
+        #[arg(long)]
+        daemon_pubkey_b64: String,
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
 }

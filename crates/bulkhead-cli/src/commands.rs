@@ -4,6 +4,7 @@ use crate::{
     local::{self, admin},
     manifest, print_json,
     remote::Remote,
+    v2,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bulkhead_core::{
@@ -26,6 +27,19 @@ enum Broker {
 pub async fn run(opts: Options, cmd: Command) -> Result<()> {
     match cmd {
         Command::Init { out_dir, force } => return keys::init(&out_dir, force),
+        Command::Adopt { dir } => return v2::adopt(&dir),
+        Command::Pack(pack_cmd) => return v2::pack(pack_cmd),
+        Command::Lease(lease_cmd) => return v2::lease(lease_cmd),
+        Command::Receipt(receipt_cmd) => return v2::receipt(receipt_cmd),
+        Command::Run {
+            root_disclosed_opt_in,
+            exe,
+            args,
+            cwd,
+            allow_env,
+        } => {
+            return v2::run_pinned(root_disclosed_opt_in, exe, args, cwd, allow_env);
+        }
         Command::Approve {
             manifest,
             key,
