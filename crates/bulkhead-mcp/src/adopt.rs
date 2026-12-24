@@ -177,3 +177,112 @@ pub fn scan_workspace_for_secrets(root: &Path) -> Result<AdoptReport, McpError> 
         suggested_mcp_config_json: serde_json::to_string_pretty(&suggested)?,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyResult {
+    pub report: AdoptReport,
+    pub backup_files: Vec<String>,
+    /// Path to the installed Cursor configuration.
+    pub written_mcp_config: String,
+}
+
+// Avoid writing through a redirected .cursor directory or copying a linked file.
+fn check_target(path: &Path, directory: bool) -> Result<bool, McpError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(McpError::InvalidRequest("redirected Cursor path".into()));
+        }
+    }
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(McpError::InvalidRequest("unexpected Cursor path type".into()));
+    }
+    Ok(true)
+}
+
+/// Preserve the original, secret-bearing configuration before installing the broker.
+pub fn apply_workspace_migration(root: &Path) -> Result<ApplyResult, McpError> {
+    let dir = root.join(".cursor");
+    let config = dir.join("mcp.json");
+    let backup = dir.join("mcp.json.bulkhead.bak");
+    let exists = check_target(&dir, true)? && check_target(&config, false)?;
+    let report = scan_workspace_for_secrets(root)?;
+    let suggested = report.suggested_mcp_config_json.as_bytes();
+    let mut backup_files = Vec::new();
+
+    if !exists {
+        fs::create_dir_all(&dir)?;
+    } else if fs::read(&config)? != suggested {
+        // Exclusive creation also prevents overwriting the original on a retry.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut original = fs::File::open(&config)?;
+        let mut copy = options.open(&backup)?;
+        std::io::copy(&mut original, &mut copy)?;
+        copy.sync_all()?;
+        backup_files.push(backup.to_string_lossy().into_owned());
+    }
+    if !exists || !backup_files.is_empty() {
+        crate::write_atomic(&config, suggested)?;
+    }
+    Ok(ApplyResult {
+        report,
+        backup_files,
+        written_mcp_config: config.to_string_lossy().into_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_preserves_original_only_in_backup() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let config = root.join(".cursor").join("mcp.json");
+        let backup = root.join(".cursor").join("mcp.json.bulkhead.bak");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let original = br#"{"mcpServers":{"old":{"env":{"GITHUB_TOKEN":"test-only-secret"}}}}"#;
+        fs::write(&config, original).unwrap();
+
+        let result = apply_workspace_migration(&root).unwrap();
+        assert_eq!(result.report.brokered_count, 1);
+        assert_eq!(Path::new(&result.written_mcp_config), config);
+        assert_eq!(result.backup_files, vec![backup.to_string_lossy().into_owned()]);
+        assert!(!format!("{result:?}").contains("test-only-secret"));
+        let installed = fs::read_to_string(&config).unwrap();
+        assert_eq!(installed, result.report.suggested_mcp_config_json);
+        assert!(!installed.contains("test-only-secret"));
+        assert!(apply_workspace_migration(&root).unwrap().backup_files.is_empty());
+        fs::write(&config, b"{}").unwrap();
+        assert!(apply_workspace_migration(&root).is_err());
+        assert_eq!(fs::read(&config).unwrap(), b"{}");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_creates_missing_cursor_config() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let result = apply_workspace_migration(&root).unwrap();
+        assert!(result.backup_files.is_empty());
+        assert_eq!(
+            fs::read_to_string(root.join(".cursor/mcp.json")).unwrap(),
+            result.report.suggested_mcp_config_json
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

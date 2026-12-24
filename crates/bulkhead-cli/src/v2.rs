@@ -1,22 +1,29 @@
 use crate::{
-    cli::{LeaseCmd, PackCmd, ReceiptCmd},
+    cli::{LeaseCmd, McpCmd, PackCmd, ReceiptCmd, ServiceCmd},
     print_json,
 };
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use bulkhead_core::SecretString;
+use bulkhead_guard::Redactor;
 use bulkhead_lease::{
-    render_approval_digest, verify_receipt_chain, ActionReceipt, LeaseSpec, ReceiptCheckpoint,
-    SignedLease,
+    render_approval_digest, verify_receipt_chain, ActionReceipt, ApprovalDigest, ApprovalVerifier,
+    AttenuationParams, CustodyBackend, LeaseError, LeaseEvaluator, LeaseSpec,
+    ReceiptJournal, SameUidCustody, SignedLease, WindowsServiceDescriptor,
 };
-use bulkhead_mcp::{run_pinned_redacted, scan_workspace_for_secrets, PinnedCommandSpec};
+use bulkhead_mcp::{
+    apply_workspace_migration, run_pinned_redacted, scan_workspace_for_secrets, HttpPackExecutor,
+    McpServer, PersistentReceiptStore, PinnedCommandSpec,
+};
 use bulkhead_packs::{
     builtin_cloudflare_pack, builtin_github_pack, builtin_private_saas_sample_pack,
-    compile_openapi_json,
+    compile_openapi_json, CapabilityPack,
 };
-use chrono::Utc;
-use ed25519_dalek::VerifyingKey;
+use chrono::{Duration, Utc};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::json;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
@@ -27,9 +34,49 @@ fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
     Ok(key)
 }
 
-pub fn adopt(dir: &Path) -> Result<()> {
-    let report = scan_workspace_for_secrets(dir)?;
-    print_json(&report)
+fn load_signing_key(path: &Path) -> Result<SigningKey> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read signing key {}", path.display()))?;
+    let bytes = STANDARD
+        .decode(raw.trim())
+        .context("invalid base64 signing key")?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ed25519 signing key must be 32 bytes"))?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+fn load_pack(pack_arg: &str) -> Result<CapabilityPack> {
+    match pack_arg.to_ascii_lowercase().as_str() {
+        "github" => Ok(builtin_github_pack()),
+        "cloudflare" => Ok(builtin_cloudflare_pack()),
+        "saas" | "private-saas" => Ok(builtin_private_saas_sample_pack()),
+        _ => {
+            let text = fs::read_to_string(pack_arg)
+                .with_context(|| format!("failed to read pack file {pack_arg}"))?;
+            Ok(CapabilityPack::from_toml(&text)?)
+        }
+    }
+}
+
+/// Fail-closed approver for headless MCP stdio sessions: step-up operations require
+/// an interactive approval companion and are denied cleanly over headless stdio.
+struct FailClosedStepUpApprover;
+
+impl ApprovalVerifier for FailClosedStepUpApprover {
+    fn verify_approval(&self, _digest: &ApprovalDigest) -> Result<bool, LeaseError> {
+        Ok(false)
+    }
+}
+
+pub fn adopt(dir: &Path, apply: bool) -> Result<()> {
+    if apply {
+        let applied = apply_workspace_migration(dir)?;
+        print_json(&applied)
+    } else {
+        let report = scan_workspace_for_secrets(dir)?;
+        print_json(&report)
+    }
 }
 
 pub fn pack(cmd: PackCmd) -> Result<()> {
@@ -77,6 +124,71 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
             let digest = render_approval_digest(&parsed);
             print_json(&digest)
         }
+        LeaseCmd::Issue {
+            spec,
+            owner_key,
+            holder_pubkey_b64,
+            out,
+        } => {
+            let raw = fs::read_to_string(&spec)
+                .with_context(|| format!("failed to read {}", spec.display()))?;
+            let parsed: LeaseSpec = serde_json::from_str(&raw).context("invalid LeaseSpec JSON")?;
+            let signing_key = load_signing_key(&owner_key)?;
+            let holder_key = parse_verifying_key(&holder_pubkey_b64)?;
+            let signed = SignedLease::issue_root(parsed, &signing_key, &holder_key)?;
+            fs::write(&out, serde_json::to_string_pretty(&signed)?)
+                .with_context(|| format!("failed to write {}", out.display()))?;
+            print_json(&json!({
+                "issued": true,
+                "lease_id": signed.spec.lease_id,
+                "out": out.display().to_string(),
+            }))
+        }
+        LeaseCmd::Attenuate {
+            lease,
+            holder_key,
+            next_holder_pubkey_b64,
+            actor_id,
+            allowed_operations,
+            allowed_resources,
+            max_calls_cap,
+            ttl_secs,
+            delegable,
+            out,
+        } => {
+            let raw = fs::read_to_string(&lease)
+                .with_context(|| format!("failed to read {}", lease.display()))?;
+            let parent: SignedLease =
+                serde_json::from_str(&raw).context("invalid SignedLease JSON")?;
+            let signing_key = load_signing_key(&holder_key)?;
+            let next_holder = parse_verifying_key(&next_holder_pubkey_b64)?;
+            let expires_at_cap = ttl_secs.map(|s| Utc::now() + Duration::seconds(s));
+            let params = AttenuationParams {
+                actor_id,
+                allowed_operations: if allowed_operations.is_empty() {
+                    None
+                } else {
+                    Some(allowed_operations)
+                },
+                allowed_resources: if allowed_resources.is_empty() {
+                    None
+                } else {
+                    Some(allowed_resources)
+                },
+                max_calls_cap,
+                expires_at_cap,
+                delegable,
+            };
+            let child = parent.attenuate(&signing_key, &next_holder, params)?;
+            fs::write(&out, serde_json::to_string_pretty(&child)?)
+                .with_context(|| format!("failed to write {}", out.display()))?;
+            print_json(&json!({
+                "attenuated": true,
+                "lease_id": child.spec.lease_id,
+                "delegation_depth": child.attenuations.len(),
+                "out": out.display().to_string(),
+            }))
+        }
         LeaseCmd::Verify {
             lease,
             owner_pubkey_b64,
@@ -100,6 +212,100 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
     }
 }
 
+pub fn mcp(cmd: McpCmd) -> Result<()> {
+    match cmd {
+        McpCmd::Serve {
+            pack,
+            lease,
+            owner_pubkey_b64,
+            daemon_key,
+            secret_env,
+            receipts_file,
+            checkpoint_file,
+            loopback_override,
+        } => {
+            let loaded_pack = load_pack(&pack)?;
+            loaded_pack.validate(&loaded_pack.origin)?;
+            let lease_raw = fs::read_to_string(&lease)
+                .with_context(|| format!("failed to read {}", lease.display()))?;
+            let signed_lease: SignedLease =
+                serde_json::from_str(&lease_raw).context("invalid SignedLease JSON")?;
+            let owner_key = parse_verifying_key(&owner_pubkey_b64)?;
+            let effective = signed_lease.verify(&owner_key, Utc::now())?;
+            let daemon_signing_key = load_signing_key(&daemon_key)?;
+            let raw_secret = std::env::var(&secret_env)
+                .with_context(|| format!("environment variable {secret_env} is not set"))?;
+            let credential = SecretString::new(raw_secret);
+            let redactor = Redactor::from_secrets(&[&credential]);
+
+            let mut executor = HttpPackExecutor::new(
+                loaded_pack.origin.clone(),
+                loaded_pack.auth_placement.clone(),
+                credential,
+            );
+            executor.loopback_override = loopback_override;
+
+            let mut server = McpServer {
+                pack: loaded_pack,
+                evaluator: LeaseEvaluator::new(effective),
+                journal: ReceiptJournal::new(daemon_signing_key),
+                executor,
+                approver: FailClosedStepUpApprover,
+                redactor: Some(redactor),
+            };
+
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            server.serve_stdio(stdin.lock(), stdout.lock())?;
+
+            if let Some(r_path) = receipts_file {
+                for r in server.journal.receipts() {
+                    PersistentReceiptStore::append_to_file(&r_path, r)?;
+                }
+            }
+            if let Some(cp_path) = checkpoint_file {
+                let cp = server.journal.checkpoint();
+                PersistentReceiptStore::write_checkpoint(&cp_path, &cp)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn service(cmd: ServiceCmd) -> Result<()> {
+    match cmd {
+        ServiceCmd::Status => {
+            let custody = SameUidCustody::new([0u8; 32]);
+            let win_desc = WindowsServiceDescriptor::default();
+            print_json(&json!({
+                "os": std::env::consts::OS,
+                "active_assurance": format!("{:?}", custody.assurance_level()),
+                "platform_label": custody.platform_label(),
+                "windows_service_target": {
+                    "account": win_desc.principal,
+                    "service_name": win_desc.service_name,
+                }
+            }))
+        }
+        ServiceCmd::InstallScript { bin_path, data_dir } => {
+            let script = format!(
+                r#"# Bulkhead Windows Service Installer (Owner Tier-2 — run in elevated PowerShell)
+$ErrorActionPreference = 'Stop'
+$BinPath = '{bin_path}'
+$DataDir = '{data_dir}'
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+sc.exe create bulkhead binPath= "`"$BinPath`" serve --db `"$DataDir\bulkhead.db`" --keys-dir `"$DataDir\keys`"" start= auto obj= "NT SERVICE\bulkhead" DisplayName= "Bulkhead Agent Custody Broker"
+sc.exe sidtype bulkhead unrestricted
+icacls.exe $DataDir /inheritance:r /grant:r "NT SERVICE\bulkhead:(OI)(CI)F" "SYSTEM:(OI)(CI)F"
+Write-Host "Installed NT SERVICE\bulkhead with locked-down data directory $DataDir"
+"#
+            );
+            println!("{script}");
+            Ok(())
+        }
+    }
+}
+
 pub fn receipt(cmd: ReceiptCmd) -> Result<()> {
     match cmd {
         ReceiptCmd::Verify {
@@ -109,17 +315,13 @@ pub fn receipt(cmd: ReceiptCmd) -> Result<()> {
         } => {
             let raw = fs::read_to_string(&receipts)
                 .with_context(|| format!("failed to read {}", receipts.display()))?;
-            let list: Vec<ActionReceipt> =
-                serde_json::from_str(&raw).context("invalid ActionReceipt[] JSON")?;
+            let list: Vec<ActionReceipt> = if raw.trim_start().starts_with('[') {
+                serde_json::from_str(&raw).context("invalid ActionReceipt[] JSON")?
+            } else {
+                PersistentReceiptStore::load_from_file(&receipts)?
+            };
             let cp = match checkpoint {
-                Some(path) => {
-                    let cp_raw = fs::read_to_string(&path)
-                        .with_context(|| format!("failed to read {}", path.display()))?;
-                    Some(
-                        serde_json::from_str::<ReceiptCheckpoint>(&cp_raw)
-                            .context("invalid ReceiptCheckpoint JSON")?,
-                    )
-                }
+                Some(path) => Some(PersistentReceiptStore::load_checkpoint(&path)?),
                 None => None,
             };
             let daemon_key = parse_verifying_key(&daemon_pubkey_b64)?;

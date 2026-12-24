@@ -152,17 +152,26 @@ pub enum Command {
     /// Inspect or sign a kill-switch update.
     #[command(subcommand)]
     Killswitch(Killswitch),
-    /// Scan a workspace (.env, mcp.json) and generate a zero-transcript migration plan.
+    /// Scan a workspace (.env, mcp.json) and generate (or apply) a zero-transcript migration plan.
     Adopt {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// Back up existing .cursor/mcp.json and write the secret-free Bulkhead MCP config.
+        #[arg(long)]
+        apply: bool,
     },
     /// Compile OpenAPI specs into fail-closed capability packs or inspect built-in packs.
     #[command(subcommand)]
     Pack(PackCmd),
-    /// Render canonical approval digests or verify attenuatable Ed25519 Action Leases.
+    /// Issue, offline-attenuate, digest, or verify attenuatable Ed25519 Action Leases.
     #[command(subcommand)]
     Lease(LeaseCmd),
+    /// Run the zero-ambient-authority MCP JSON-RPC 2.0 stdio server for IDEs and agents.
+    #[command(subcommand)]
+    Mcp(McpCmd),
+    /// Inspect OS custody assurance or emit the NT SERVICE\bulkhead installer script.
+    #[command(subcommand)]
+    Service(ServiceCmd),
     /// Verify Ed25519-signed receipt chains and independent truncation checkpoints.
     #[command(subcommand)]
     Receipt(ReceiptCmd),
@@ -290,12 +299,90 @@ pub enum LeaseCmd {
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Sign a root Action Lease with the owner's Ed25519 private key.
+    Issue {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        owner_key: PathBuf,
+        #[arg(long)]
+        holder_pubkey_b64: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Offline-attenuate a SignedLease into a strictly narrower child lease for a subagent.
+    Attenuate {
+        #[arg(long)]
+        lease: PathBuf,
+        #[arg(long)]
+        holder_key: PathBuf,
+        #[arg(long)]
+        next_holder_pubkey_b64: String,
+        #[arg(long)]
+        actor_id: String,
+        #[arg(long = "op")]
+        allowed_operations: Vec<String>,
+        #[arg(long = "resource")]
+        allowed_resources: Vec<String>,
+        #[arg(long)]
+        max_calls_cap: Option<u32>,
+        #[arg(long)]
+        ttl_secs: Option<i64>,
+        #[arg(long)]
+        delegable: bool,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Verify a SignedLease JSON file against a trusted owner Ed25519 public key.
     Verify {
         #[arg(long)]
         lease: PathBuf,
         #[arg(long)]
         owner_pubkey_b64: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum McpCmd {
+    /// Serve a reviewed or compiled CapabilityPack over MCP JSON-RPC 2.0 stdio.
+    Serve {
+        /// Built-in pack name (github, cloudflare, saas) or path to a pack TOML file.
+        #[arg(long)]
+        pack: String,
+        /// Path to the SignedLease JSON file authorizing this session.
+        #[arg(long)]
+        lease: PathBuf,
+        /// Base64 Ed25519 public key of the trusted lease owner.
+        #[arg(long)]
+        owner_pubkey_b64: String,
+        /// Path to the daemon Ed25519 signing key for ActionReceipts.
+        #[arg(long)]
+        daemon_key: PathBuf,
+        /// Environment variable holding the upstream credential (injected on the wire only).
+        #[arg(long)]
+        secret_env: String,
+        /// Optional JSONL file to persist signed ActionReceipts.
+        #[arg(long)]
+        receipts_file: Option<PathBuf>,
+        /// Optional file to persist the signed ReceiptCheckpoint on session exit.
+        #[arg(long)]
+        checkpoint_file: Option<PathBuf>,
+        /// Offline E2E only: loopback HTTP base URL (e.g. http://127.0.0.1:18080).
+        #[arg(long)]
+        loopback_override: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ServiceCmd {
+    /// Report the current platform custody assurance level and Windows service descriptor.
+    Status,
+    /// Print a hardened owner-run PowerShell script to install NT SERVICE\bulkhead on Windows.
+    InstallScript {
+        #[arg(long, default_value = "C:\\Program Files\\Bulkhead\\bulkhead.exe")]
+        bin_path: String,
+        #[arg(long, default_value = "C:\\ProgramData\\Bulkhead")]
+        data_dir: String,
     },
 }
 

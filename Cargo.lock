@@ -259,6 +259,9 @@ dependencies = [
  "bulkhead-core",
  "bulkhead-crypto",
  "bulkhead-guard",
+ "bulkhead-lease",
+ "bulkhead-mcp",
+ "bulkhead-packs",
  "bulkhead-server",
  "bulkhead-store",
  "chrono",
@@ -349,6 +352,7 @@ dependencies = [
 name = "bulkhead-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bulkhead-core",
  "bulkhead-guard",
  "bulkhead-lease",
@@ -356,11 +360,14 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
  "toml",
+ "url",
  "uuid",
 ]
 
