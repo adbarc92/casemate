@@ -1,0 +1,239 @@
+use super::*;
+use bulkhead_core::SecretString;
+use bulkhead_guard::{Redactor, REDACTED_MARKER};
+use bulkhead_lease::*;
+use bulkhead_packs::{builtin_github_pack, PackOperation};
+use chrono::{DateTime, Duration, Utc};
+use ed25519_dalek::SigningKey;
+use serde_json::{json, Value};
+use std::{cell::Cell, fs, path::PathBuf};
+
+const REPO: &str = "acme/widget";
+const READ: &str = "github.pr.read";
+const REVIEW: &str = "github.pr.review.submit";
+const LOGS: &str = "github.actions.logs.download";
+const ROLE: &str = "arn:aws:iam::123456789012:role/demo";
+const STS: &str = "aws.sts.assume_role";
+const SECRET: &str = "sample-secret-183";
+
+fn key(n: u8) -> SigningKey { SigningKey::from_bytes(&[n;32]) }
+
+fn evaluator(now: DateTime<Utc>, contract: CustodyContract, rules: &[(&str,&str,bool)]) -> LeaseEvaluator {
+    let spec = LeaseSpec {
+        lease_id: "job-7".into(), principal: "alice".into(), issued_at: now - Duration::minutes(1),
+        expires_at: now + Duration::hours(1), policy_version: "v2".into(), contract,
+        delegable: false, max_delegation_depth: 0,
+        rules: rules.iter().map(|&(operation,resource,step_up)| OperationRule {
+            operation: operation.into(), resources: vec![resource.into()], max_calls: 2, step_up,
+            risk_class: if step_up { RiskClass::ExternalVisible } else { RiskClass::ReadOnly },
+        }).collect(),
+    };
+    let signed = SignedLease::issue_root(spec,&key(1),&key(2).verifying_key()).unwrap();
+    LeaseEvaluator::new(signed.verify(&key(1).verifying_key(),now).unwrap())
+}
+
+fn check_chain(journal: &ReceiptJournal, decisions: &[ActionDecision]) {
+    let receipts = journal.receipts();
+    assert_eq!(receipts.iter().map(|r|r.decision).collect::<Vec<_>>(),decisions);
+    assert!(!serde_json::to_string(receipts).unwrap().contains(SECRET));
+    verify_receipt_chain(receipts,&key(3).verifying_key(),Some(&journal.checkpoint())).unwrap();
+}
+
+struct Github(Cell<usize>);
+impl PackExecutor for Github {
+    fn execute(&self, op: &PackOperation, resource: &str, args: &Value) -> Result<Value,McpError> {
+        assert_eq!(resource, REPO);
+        self.0.set(self.0.get()+1);
+        match op.id.as_str() {
+            READ if args["pull_number"] == 13 => Ok(json!({"title":"https://example.org/?X-Amz-Signature=private"})),
+            READ if args["pull_number"] == 14 => Err(McpError::InvalidRequest(SECRET.into())),
+            READ => Ok(json!({"number":args["pull_number"],"title":SECRET,"user":{"login":"alice","token":SECRET},"extra":"omit"})),
+            REVIEW => Ok(json!({"id":9,"state":"APPROVED","body":SECRET})),
+            _ => panic!("unexpected execution"),
+        }
+    }
+}
+
+type Server = McpServer<Github,DeterministicTestApprover>;
+fn server(now: DateTime<Utc>, approve: bool) -> Server {
+    McpServer {
+        pack: builtin_github_pack(),
+        evaluator: evaluator(now,CustodyContract::Brokered,&[(READ,REPO,false),(REVIEW,REPO,true),(LOGS,REPO,false)]),
+        journal: ReceiptJournal::new(key(3)), executor: Github(Cell::new(0)),
+        approver: DeterministicTestApprover::new(approve),
+        redactor: Some(Redactor::from_secrets(&[&SecretString::new(SECRET.into())])),
+    }
+}
+
+fn call(server: &mut Server, now: DateTime<Utc>, name: &str, arguments: Value) -> Value {
+    let req=json!({"jsonrpc":"2.0","method":"tools/call","id":"req","params":{"name":name,"arguments":arguments}});
+    let line=server.handle_jsonrpc_line(&req.to_string(),now).unwrap();
+    assert!(!line.contains(SECRET));
+    let reply: Value=serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"],"req");
+    reply
+}
+
+#[test]
+fn stdio_session_lists_only_permitted_tools_and_projects_signed_results() {
+    let now=Utc::now();
+    let mut s=server(now,true);
+    let input = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"github.pr.read","arguments":{"resource":"acme/widget","pull_number":7}}}
+"#;
+    let mut output=Vec::new();
+    s.serve_stdio(input.as_bytes(),&mut output).unwrap();
+    let wire=String::from_utf8(output).unwrap();
+    assert!(!wire.contains(SECRET));
+    let replies:Vec<Value>=wire.lines().map(|l|serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(replies.len(),3);
+    assert_eq!(replies[0]["result"],json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"bulkhead","version":"2.0.0"},"capabilities":{"tools":{}}}));
+    let tools=replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(),2);
+    assert_eq!(tools[0]["name"],READ);
+    assert_eq!(tools[1]["name"],REVIEW);
+    let result=&replies[2]["result"];
+    let projected:Value=serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(projected,json!({"number":7,"title":REDACTED_MARKER,"user":{"login":"alice"}}));
+    let first=&s.journal.receipts()[0];
+    assert_eq!(result["receipt_id"],first.receipt_id);
+    assert_eq!(result["receipt_signature_b64"],first.signature_b64);
+    let review=call(&mut s,now,REVIEW,json!({"resource":REPO,"params":{"event":"APPROVE","body":SECRET}}));
+    assert!(review["result"]["content"][0]["text"].as_str().unwrap().contains("APPROVED"));
+    assert_eq!(s.executor.0.get(),2);
+    check_chain(&s.journal,&[ActionDecision::Allowed,ActionDecision::StepUpApproved]);
+}
+
+#[test]
+fn denials_are_signed_without_forwarding_agent_input() {
+    let now=Utc::now();
+    let mut s=server(now,false);
+    for (op,args) in [
+        (REVIEW,json!({"resource":REPO})), (READ,json!({"resource":SECRET})),
+        (LOGS,json!({"resource":REPO})), (SECRET,json!({"resource":REPO})),
+        (READ,json!({"resource":REPO,"repo":"other","owner":"acme"})),
+        (READ,json!({"resource":REPO,"origin":SECRET})),
+        (READ,json!({"resource":REPO})),
+    ] {
+        let time=if args==json!({"resource":REPO}) && op==READ {now+Duration::hours(2)} else {now};
+        assert!(call(&mut s,time,op,args)["error"].is_object());
+    }
+    assert_eq!(s.executor.0.get(),0);
+    check_chain(&s.journal,&[ActionDecision::Denied;7]);
+}
+
+#[test]
+fn failed_projection_and_executor_never_echo_sensitive_data_and_spend_budget() {
+    let now=Utc::now();
+    let mut s=server(now,true);
+    for n in [13,14,15] {
+        let reply=call(&mut s,now,READ,json!({"resource":REPO,"pull_number":n}));
+        assert!(reply["error"].is_object());
+        assert!(!reply.to_string().contains("Signature=private"));
+    }
+    assert_eq!(s.executor.0.get(),2);
+    check_chain(&s.journal,&[ActionDecision::Denied;3]);
+}
+
+#[test]
+fn malformed_lines_and_notifications_do_not_execute() {
+    let now=Utc::now();
+    let mut s=server(now,true);
+    for (req,code) in [("{",-32700),("{}",-32600),(r#"{"jsonrpc":"2.0","method":"unknown","id":2}"#,-32601),
+        (r#"{"jsonrpc":"2.0","method":"tools/call","id":2}"#,-32602)] {
+        let reply:Value=serde_json::from_str(&s.handle_jsonrpc_line(req,now).unwrap()).unwrap();
+        assert_eq!(reply["error"]["code"],code);
+    }
+    assert!(s.handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"github.pr.read","arguments":{"resource":"acme/widget"}}}"#,now).is_none());
+    assert_eq!(s.executor.0.get(),0);
+}
+
+struct Minter(Cell<usize>);
+impl StsMinter for Minter {
+    fn mint(&self,role:&str,session:&str,duration:u32)->Result<AwsCredentialProcessOutput,McpError>{
+        assert_eq!((role,session,duration),(ROLE,"job",900));
+        self.0.set(self.0.get()+1);
+        Ok(AwsCredentialProcessOutput{version:1,access_key_id:"test-id".into(),secret_access_key:SECRET.into(),
+            session_token:"test-token".into(),expiration:"2030-01-01T00:00:00Z".into()})
+    }
+}
+
+#[test]
+fn credential_process_is_scoped_and_kill_switch_blocks_future_mints() {
+    let now=Utc::now();
+    let mut broker=AwsDerivedBroker{minter:Minter(Cell::new(0)),evaluator:evaluator(now,CustodyContract::DerivedDisclosed,&[(STS,ROLE,false)]),
+        journal:ReceiptJournal::new(key(3)),kill_switch_active:false};
+    let output=broker.credential_process(ROLE,"job",900,now).unwrap();
+    assert_eq!(serde_json::to_value(output).unwrap(),json!({"Version":1,"AccessKeyId":"test-id","SecretAccessKey":SECRET,"SessionToken":"test-token","Expiration":"2030-01-01T00:00:00Z"}));
+    assert!(broker.credential_process(SECRET,"job",900,now).is_err());
+    broker.kill_switch_active=true;
+    assert!(matches!(broker.credential_process(ROLE,"job",900,now),Err(McpError::KillSwitchActive)));
+    broker.kill_switch_active=false;
+    broker.evaluator=evaluator(now,CustodyContract::Brokered,&[(STS,ROLE,false)]);
+    assert!(broker.credential_process(ROLE,"job",900,now).is_err());
+    broker.evaluator=evaluator(now,CustodyContract::DerivedDisclosed,&[(STS,ROLE,true)]);
+    assert!(matches!(broker.credential_process(ROLE,"job",900,now),Err(McpError::StepUpRequired{..})));
+    assert_eq!(broker.minter.0.get(),1);
+    use ActionDecision::*;
+    check_chain(&broker.journal,&[Allowed,Denied,Denied,Denied,Denied]);
+}
+
+fn command(executable:PathBuf)->PinnedCommandSpec {
+    PinnedCommandSpec{executable,args:vec![],cwd:std::env::current_dir().unwrap(),
+        env_allowlist:vec!["SystemRoot".into()],explicit_root_disclosed_opt_in:true}
+}
+
+#[test]
+fn refuses_shells_eval_and_implicit_root_access() {
+    let mut spec=command(std::env::current_exe().unwrap());
+    spec.explicit_root_disclosed_opt_in=false;
+    assert!(matches!(validate_pinned_command(&spec),Err(McpError::RootDisclosedOptInRequired)));
+    for (exe,arg) in [("sh","-c"),("/bin/bash",""),(r"C:\Windows\PwSh.ExE",""),("cmd.exe","/c"),("python","-c"),("python3.exe","-c"),("node","--eval"),("perl","-e"),("ruby","-e")] {
+        let mut spec=command(exe.into());
+        spec.args.push(arg.into());
+        assert!(matches!(validate_pinned_command(&spec),Err(McpError::InterpreterBlocked(_))));
+    }
+}
+
+#[test]
+fn child_print() {
+    if let Ok(value)=std::env::var("BULKHEAD_TEST_CHILD_SECRET") {
+        assert!(std::env::var_os("PATH").is_none());
+        println!("stdout={value}");
+        eprintln!("stderr={value}");
+    }
+}
+
+#[test]
+fn child_output_is_scrubbed_on_both_streams() {
+    let mut spec=command(std::env::current_exe().unwrap());
+    spec.args=vec!["--exact".into(),"tests::child_print".into(),"--nocapture".into()];
+    let result=run_pinned_redacted(&spec,&[("BULKHEAD_TEST_CHILD_SECRET".into(),SecretString::new(SECRET.into()))]).unwrap();
+    assert_eq!(result.status_code,0);
+    assert!(result.stdout.contains("stdout=[REDACTED]"));
+    assert!(result.stderr.contains("stderr=[REDACTED]"));
+    assert!(!result.stdout.contains(SECRET) && !result.stderr.contains(SECRET));
+    assert_eq!(result.custody_notice,"RootDisclosed (accident-proof zero-transcript defense-in-depth only)");
+}
+
+#[test]
+fn adopt_reports_names_and_posture_only() {
+    let dir=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join(".cursor")).unwrap();
+    assert_eq!(scan_workspace_for_secrets(&dir).unwrap().brokered_pct,0);
+    fs::write(dir.join(".env"),format!("# SECRET=ignored\nexport GITHUB_TOKEN={SECRET}\nPORT=80\nAWS_ACCESS_KEY_ID={SECRET}")).unwrap();
+    fs::write(dir.join(".env.local"),format!("DATABASE_URL={SECRET}\nCUSTOM_PASSWORD={SECRET}")).unwrap();
+    for (file,key) in [(".cursor/mcp.json","OPENAI_API_KEY"),("claude_desktop_config.json","AWS_SECRET_ACCESS_KEY"),(".mcp.json","SLACK_BOT_TOKEN")] {
+        fs::write(dir.join(file),json!({"mcpServers":{"demo":{"env":{(key):SECRET}}}}).to_string()).unwrap();
+    }
+    let report=scan_workspace_for_secrets(&dir).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((report.brokered_count,report.derived_count,report.legacy_count),(3,2,2));
+    assert_eq!((report.brokered_pct,report.derived_pct,report.legacy_pct),(43,29,29));
+    assert!(!format!("{report:?}").contains(SECRET));
+    let config:Value=serde_json::from_str(&report.suggested_mcp_config_json).unwrap();
+    assert_eq!(config["mcpServers"]["bulkhead"],json!({"command":"bulkhead","args":["mcp","serve"]}));
+}

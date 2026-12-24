@@ -1,0 +1,189 @@
+use crate::{audit, McpError};
+use bulkhead_core::{canonical_json_bytes, parse_json_no_duplicates};
+use bulkhead_guard::Redactor;
+use bulkhead_lease::{
+    ActionDecision, ApprovalDigest, ApprovalVerifier, AuthDecision, CustodyContract, LeaseEvaluator,
+    ReceiptJournal,
+};
+use bulkhead_packs::{project_response_json, CapabilityPack, PackError, PackOperation};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Map, Value};
+use std::io::{BufRead, Write};
+
+/// Implementations must pin the owner-bound origin and resolve targets within
+/// the authorized resource. The params object contains no resource selector.
+pub trait PackExecutor {
+    fn execute(&self, op: &PackOperation, resource: &str, args: &Value) -> Result<Value, McpError>;
+}
+
+pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
+    pub pack: CapabilityPack,
+    pub evaluator: LeaseEvaluator,
+    pub journal: ReceiptJournal,
+    pub executor: E,
+    pub approver: A,
+    pub redactor: Option<Redactor>,
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn invalid_params() -> McpError {
+    McpError::InvalidRequest("invalid tool parameters".into())
+}
+
+impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
+    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> Result<(), McpError> {
+        for line in reader.lines() {
+            if let Some(reply) = self.handle_jsonrpc_line(&line?,Utc::now()) {
+                writeln!(writer,"{reply}")?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_jsonrpc_line(&mut self, line: &str, now: DateTime<Utc>) -> Option<String> {
+        let Ok(request) = parse_json_no_duplicates(line) else {
+            return Some(rpc_error(&Value::Null,-32700,"Parse error").to_string());
+        };
+        let id = &request["id"];
+        let method = request["method"].as_str();
+        if request["jsonrpc"] != "2.0" || method.is_none() ||
+            !(id.is_null() || id.is_string() || id.is_number()) {
+            return Some(rpc_error(&Value::Null,-32600,"Invalid Request").to_string());
+        }
+        // Never execute an unacknowledged tool invocation.
+        if request.get("id").is_none() || method == Some("notifications/initialized") {
+            return None;
+        }
+        let result = match method {
+            Some("initialize") => Ok(json!({
+                "protocolVersion":"2024-11-05",
+                "serverInfo":{"name":"bulkhead","version":"2.0.0"},
+                "capabilities":{"tools":{}}
+            })),
+            Some("tools/list") => Ok(self.list()),
+            Some("tools/call") => self.call(&request["params"],now),
+            _ => return Some(rpc_error(id,-32601,"Method not found").to_string()),
+        };
+        // Never serialize a provider's error or arbitrary caller text.
+        let reply = match result {
+            Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+            Err(McpError::InvalidRequest(_)) => rpc_error(id,-32602,"Invalid params"),
+            Err(McpError::StepUpRequired{digest_sha256}) => {
+                let mut reply=rpc_error(id,-32001,"Step-up approval required");
+                reply["error"]["data"]=json!({"digest_sha256":digest_sha256});
+                reply
+            }
+            Err(McpError::Pack(PackError::CapabilityUrlBlocked)) =>
+                rpc_error(id,-32002,"Capability URL blocked"),
+            Err(_) => rpc_error(id,-32000,"Operation denied"),
+        };
+        Some(reply.to_string())
+    }
+
+    fn list(&self) -> Value {
+        let spec = self.evaluator.effective().spec();
+        let tools: Vec<_> = self.pack.operations.iter()
+            .filter(|op| spec.contract == CustodyContract::Brokered &&
+                !op.denied_by_default && spec.rules.iter().any(|r| r.operation == op.id))
+            .map(|op| {
+                let mut properties = Map::new();
+                for name in &op.allowed_params {
+                    properties.insert(name.clone(),json!({}));
+                }
+                properties.insert("resource".into(),json!({"type":"string"}));
+                json!({"name":op.id,"inputSchema":{"type":"object","properties":properties,
+                    "required":["resource"],"additionalProperties":false}})
+            }).collect();
+        json!({"tools":tools})
+    }
+
+    fn call(&mut self, params: &Value, now: DateTime<Utc>) -> Result<Value,McpError> {
+        let name = params["name"].as_str().ok_or_else(invalid_params)?;
+        let arguments = &params["arguments"];
+        let resource = arguments["resource"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid_params)?;
+        let request = canonical_json_bytes(params).map_err(|_|invalid_params())?;
+        let mut entry = audit::entry(&self.evaluator,name,resource,audit::digest(&request));
+        let (decision,projected) = match self.execute(name,resource,arguments,now) {
+            Ok(value) => value,
+            Err(err) => {
+                self.journal.append(entry);
+                return Err(err);
+            }
+        };
+        let text = projected.to_string();
+        entry.decision = decision;
+        entry.outcome = "ok".into();
+        entry.response_digest = audit::digest(text.as_bytes());
+        let receipt = self.journal.append(entry);
+        Ok(json!({"content":[{"type":"text","text":text}],"isError":false,
+            "receipt_id":receipt.receipt_id,"receipt_signature_b64":receipt.signature_b64}))
+    }
+
+    fn execute(&mut self, name: &str, resource: &str, arguments: &Value, now: DateTime<Utc>)
+        -> Result<(ActionDecision,Value),McpError> {
+        let op = self.pack.operation(name)
+            .filter(|op| !op.denied_by_default)
+            .ok_or_else(||McpError::OperationDenied("unavailable tool".into()))?;
+        if self.evaluator.effective().spec().contract != CustodyContract::Brokered {
+            return Err(McpError::OperationDenied("requires Brokered".into()));
+        }
+        let args = tool_args(op,resource,arguments)?;
+        let auth = self.evaluator.authorize(name,resource,now)?;
+        let decision = if op.step_up || matches!(auth,AuthDecision::RequireStepUp{..}) {
+            // Mirror LeaseEvaluator::authorize. Only signed policy fields and
+            // the exact resource it accepted may appear in approval text.
+            let spec = self.evaluator.effective().spec();
+            let bytes = canonical_json_bytes(&json!({
+                "lease_id":spec.lease_id,"operation":name,"resource":resource,
+                "policy_version":spec.policy_version,
+            })).map_err(|_|invalid_params())?;
+            let sha256_hex = match auth {
+                AuthDecision::RequireStepUp{digest_sha256} => digest_sha256,
+                AuthDecision::Allow => audit::digest(&bytes),
+            };
+            let digest = ApprovalDigest {
+                canonical_text: String::from_utf8(bytes).map_err(|_|invalid_params())?,
+                sha256_hex,
+            };
+            if !self.approver.verify_approval(&digest)? {
+                return Err(McpError::StepUpRequired{digest_sha256:digest.sha256_hex});
+            }
+            ActionDecision::StepUpApproved
+        } else {
+            ActionDecision::Allowed
+        };
+        let raw = self.executor.execute(op,resource,&args)
+            .map_err(|_|McpError::OperationDenied("execution failed".into()))?;
+        let projected = project_response_json(&raw,&op.response_projection,op.deny_capability_urls,self.redactor.as_ref())?;
+        Ok((decision,projected.value))
+    }
+}
+
+fn tool_args(op: &PackOperation,resource: &str,arguments: &Value) -> Result<Value,McpError> {
+    let mut args=arguments.as_object().ok_or_else(invalid_params)?.clone();
+    args.remove("resource");
+    // Accept a params envelope as well as the flat MCP schema, never both.
+    if !op.allowed_params.iter().any(|p|p=="params") {
+        if let Some(inner)=args.remove("params") {
+            if !args.is_empty() {return Err(invalid_params());}
+            args=inner.as_object().ok_or_else(invalid_params)?.clone();
+        }
+    }
+    if args.keys().any(|k| k=="resource" || !op.allowed_params.contains(k)) {
+        return Err(invalid_params());
+    }
+    if op.id.starts_with("github.") && (args.contains_key("owner") || args.contains_key("repo")) {
+        let repo = resource.strip_prefix("repo:").unwrap_or(resource);
+        let (owner,repo)=repo.split_once('/').ok_or_else(invalid_params)?;
+        for (key,expected) in [("owner",owner),("repo",repo)] {
+            if args.get(key).is_some_and(|v|v.as_str()!=Some(expected)) {
+                return Err(McpError::OperationDenied("repository mismatch".into()));
+            }
+        }
+    }
+    Ok(Value::Object(args))
+}
