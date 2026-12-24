@@ -7,6 +7,9 @@ members = [
     "crates/bulkhead-guard",
     "crates/bulkhead-adapters",
     "crates/bulkhead-server",
+    "crates/bulkhead-lease",
+    "crates/bulkhead-packs",
+    "crates/bulkhead-mcp",
     "crates/bulkhead-cli",
 ]
 
