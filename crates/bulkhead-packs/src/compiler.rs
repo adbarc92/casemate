@@ -36,8 +36,14 @@ const SENSITIVE_FIELD_KEYWORDS: &[&str] = &[
     "credential",
 ];
 
+/// Maximum OpenAPI input size accepted by the compiler (4 MiB) to prevent OOM DoS.
+pub const MAX_OPENAPI_BYTES: usize = 4 * 1024 * 1024;
+
 /// Deterministically compile an OpenAPI 3.x JSON document into a fail-closed `LocalCompiled` pack.
 pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<CapabilityPack, PackError> {
+    if openapi_json.len() > MAX_OPENAPI_BYTES {
+        return Err(PackError::InvalidOpenApi("OpenAPI document exceeds 4 MiB limit"));
+    }
     if pack_id.trim().is_empty() {
         return Err(PackError::InvalidPack("pack_id must not be empty"));
     }

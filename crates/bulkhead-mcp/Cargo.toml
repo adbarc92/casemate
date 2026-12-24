@@ -9,12 +9,16 @@ bulkhead-core = { path = "../bulkhead-core" }
 bulkhead-guard = { path = "../bulkhead-guard" }
 bulkhead-lease = { path = "../bulkhead-lease" }
 bulkhead-packs = { path = "../bulkhead-packs" }
+base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 toml.workspace = true
+url.workspace = true
 uuid.workspace = true

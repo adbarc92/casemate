@@ -447,3 +447,33 @@ impl LeaseEvaluator {
         }
     }
 }
+
+/// Thread-safe wrapper for concurrent agent tool invocations sharing one Action Lease.
+/// Enforces atomic budget accounting under high parallelism (zero TOCTOU race leaks).
+#[derive(Clone)]
+pub struct ConcurrentLeaseEvaluator {
+    inner: std::sync::Arc<std::sync::Mutex<LeaseEvaluator>>,
+}
+
+impl ConcurrentLeaseEvaluator {
+    pub fn new(effective: EffectiveLease) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(LeaseEvaluator::new(effective))),
+        }
+    }
+
+    pub fn authorize(
+        &self,
+        operation: &str,
+        resource: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AuthDecision, LeaseError> {
+        let mut guard = self.inner.lock().map_err(|_| LeaseError::Custody)?;
+        guard.authorize(operation, resource, now)
+    }
+
+    pub fn remaining_budget(&self, operation: &str) -> Option<u32> {
+        let guard = self.inner.lock().ok()?;
+        guard.remaining.get(operation).copied()
+    }
+}

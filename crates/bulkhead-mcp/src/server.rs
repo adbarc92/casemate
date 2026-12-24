@@ -8,7 +8,7 @@ use bulkhead_lease::{
 use bulkhead_packs::{project_response_json, CapabilityPack, PackError, PackOperation};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 /// Implementations must pin the owner-bound origin and resolve targets within
 /// the authorized resource. The params object contains no resource selector.
@@ -33,10 +33,41 @@ fn invalid_params() -> McpError {
     McpError::InvalidRequest("invalid tool parameters".into())
 }
 
+/// Maximum JSON-RPC line size accepted over stdio (1 MiB) to prevent OOM DoS.
+pub const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
+
 impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
-    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, reader: R, mut writer: W) -> Result<(), McpError> {
-        for line in reader.lines() {
-            if let Some(reply) = self.handle_jsonrpc_line(&line?,Utc::now()) {
+    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<(), McpError> {
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let mut limited = (&mut reader).take((MAX_JSONRPC_LINE_BYTES + 1) as u64);
+            let n = limited.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if buf.len() > MAX_JSONRPC_LINE_BYTES {
+                // Drain remainder of oversized line so framing stays synchronized.
+                if !buf.ends_with(b"\n") {
+                    let mut sink = Vec::new();
+                    let _ = reader.read_until(b'\n', &mut sink);
+                }
+                let err = rpc_error(&Value::Null, -32600, "Request exceeds 1 MiB limit").to_string();
+                writeln!(writer, "{err}")?;
+                writer.flush()?;
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                let err = rpc_error(&Value::Null, -32700, "Invalid UTF-8").to_string();
+                writeln!(writer, "{err}")?;
+                writer.flush()?;
+                continue;
+            };
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(reply) = self.handle_jsonrpc_line(trimmed, Utc::now()) {
                 writeln!(writer,"{reply}")?;
                 writer.flush()?;
             }
