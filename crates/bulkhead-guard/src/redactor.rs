@@ -41,12 +41,24 @@ const GENERIC_TOKEN_PATTERN: &str = concat!(
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
+const GENERIC_TOKEN_PREFIXES: &[&[u8]] = &[
+    b"sk_live_",
+    b"sk_test_",
+    b"rk_live_",
+    b"whsec_",
+    b"ghp_",
+    b"AIza",
+];
+
 fn generic_tokens() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(GENERIC_TOKEN_PATTERN).expect("generic token regex is a valid constant"))
 }
 
 struct Inner {
+    /// Single-pass SIMD (Teddy/auto) pre-screen covering all secret variants AND the 6 generic-token prefixes.
+    /// If `prefilter.is_match(hay)` is false, neither a secret nor a generic token can exist in `hay`.
+    prefilter: Option<AhoCorasick>,
     automaton: Option<AhoCorasick>,
     pattern_count: usize,
     max_pattern_len: usize,
@@ -106,14 +118,56 @@ impl Redactor {
             }
         };
 
+        let prefilter = if build_failed {
+            None
+        } else {
+            // Standard + DFA gives the fastest single-pass `is_match` loop (1 table lookup/byte,
+            // immediate exit on any match state) without LeftmostFirst priority overhead or NFA fallback.
+            AhoCorasick::builder()
+                .match_kind(MatchKind::Standard)
+                .kind(Some(AhoCorasickKind::DFA))
+                .build(
+                    patterns
+                        .iter()
+                        .map(|p| p.as_slice())
+                        .chain(GENERIC_TOKEN_PREFIXES.iter().copied()),
+                )
+                .or_else(|_| {
+                    AhoCorasick::builder()
+                        .match_kind(MatchKind::LeftmostFirst)
+                        .build(
+                            patterns
+                                .iter()
+                                .map(|p| p.as_slice())
+                                .chain(GENERIC_TOKEN_PREFIXES.iter().copied()),
+                        )
+                })
+                .ok()
+        };
+
         Self {
             inner: Arc::new(Inner {
+                prefilter,
                 automaton,
                 pattern_count: patterns.len(),
                 max_pattern_len,
                 build_failed,
             }),
         }
+    }
+
+    /// Single-pass SIMD pre-check: true iff any configured secret OR generic-token prefix appears in `hay`.
+    #[inline]
+    fn has_any_match(&self, hay: &[u8]) -> bool {
+        if let Some(pf) = &self.inner.prefilter {
+            return pf.is_match(hay);
+        }
+        if let Some(ac) = &self.inner.automaton {
+            if ac.is_match(hay) {
+                return true;
+            }
+        }
+        generic_tokens().is_match(hay)
     }
 
     /// Returns the redacted string and the number of redacted spans.
@@ -126,6 +180,11 @@ impl Redactor {
             };
         }
         let bytes = input.as_bytes();
+        // Zero-allocation fast path for clean strings (the overwhelming common case):
+        // skips span vectors, char-boundary widening, interval merging, and UTF-8 re-validation.
+        if !self.has_any_match(bytes) {
+            return (input.to_owned(), 0);
+        }
         // Fragment patterns can end mid code point; widen spans to char boundaries.
         let widened = self
             .find_intervals(bytes)
@@ -166,6 +225,7 @@ impl Redactor {
                 .max(GENERIC_TOKEN_CARRY),
             saw_input: false,
             failed_marker_emitted: false,
+            suppress_generic_tail: None,
         }
     }
 
@@ -192,6 +252,10 @@ pub struct StreamRedactor<'a> {
     keep: usize,
     saw_input: bool,
     failed_marker_emitted: bool,
+    /// Active when a greedy generic token exceeded `max_carry` and was already flushed as
+    /// `[REDACTED]`: stores whether `-`/`_` continue the token (`true` for `AIza...`, `false`
+    /// for `[A-Za-z0-9]` tokens) so remaining tail bytes are dropped without leaking or OOM.
+    suppress_generic_tail: Option<bool>,
 }
 
 impl fmt::Debug for StreamRedactor<'_> {
@@ -215,20 +279,31 @@ fn widen_utf8_byte_span(bytes: &[u8], mut s: usize, mut e: usize) -> (usize, usi
     (s, e)
 }
 
-/// Moves `cut` backward past any trailing UTF-8 continuation bytes so we never split a multi-byte
-/// UTF-8 code point across flushed stream chunks.
-fn floor_utf8_cut(bytes: &[u8], mut cut: usize) -> usize {
-    if cut >= bytes.len() {
+/// Moves `cut` backward past at most 3 UTF-8 continuation bytes so valid multi-byte UTF-8
+/// code points are never split across flushed stream chunks, while malformed non-UTF-8 runs
+/// of `0x80..=0xBF` cannot force `cut == 0` and bypass `max_carry`.
+fn floor_utf8_cut(bytes: &[u8], orig_cut: usize) -> usize {
+    if orig_cut >= bytes.len() {
         return bytes.len();
     }
-    while cut > 0 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+    let mut cut = orig_cut;
+    let floor = orig_cut.saturating_sub(3);
+    while cut > floor && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
         cut -= 1;
+    }
+    if (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        return orig_cut;
     }
     cut
 }
 
+#[inline]
+fn is_generic_token_tail_byte(b: u8, allow_dash_underscore: bool) -> bool {
+    b.is_ascii_alphanumeric() || (allow_dash_underscore && (b == b'_' || b == b'-'))
+}
+
 impl StreamRedactor<'_> {
-    pub fn push(&mut self, chunk: &[u8]) -> (Vec<u8>, usize) {
+    pub fn push(&mut self, mut chunk: &[u8]) -> (Vec<u8>, usize) {
         if chunk.is_empty() {
             return (Vec::new(), 0);
         }
@@ -236,8 +311,63 @@ impl StreamRedactor<'_> {
         if self.redactor.inner.build_failed {
             return self.fail_closed();
         }
+        if let Some(allow_dash_underscore) = self.suppress_generic_tail {
+            match chunk
+                .iter()
+                .position(|&b| !is_generic_token_tail_byte(b, allow_dash_underscore))
+            {
+                None => return (Vec::new(), 0),
+                Some(idx) => {
+                    self.suppress_generic_tail = None;
+                    chunk = &chunk[idx..];
+                }
+            }
+        }
+
+        // Single-copy clean-chunk fast path for large chunks: avoids copying `chunk` into `self.carry`
+        // only to immediately copy it back out into `out`.
+        // Soundness: every pattern in `prefilter` has length <= keep + 1, so any match spanning
+        // `self.carry` into `chunk` lies wholly in `self.carry ++ chunk[..keep]`, and any match
+        // starting in `chunk` lies wholly in `chunk`.
+        if chunk.len() > self.keep && !self.redactor.has_any_match(chunk) {
+            let prev_len = self.carry.len();
+            let boundary_clean = if prev_len == 0 {
+                true
+            } else {
+                self.carry.extend_from_slice(&chunk[..self.keep]);
+                let clean = !self.redactor.has_any_match(&self.carry);
+                self.carry.truncate(prev_len);
+                clean
+            };
+            if boundary_clean {
+                let raw_cut = chunk.len() - self.keep;
+                let cut = floor_utf8_cut(chunk, raw_cut);
+                if cut > 0 {
+                    let mut out = Vec::with_capacity(prev_len + cut);
+                    out.extend_from_slice(&self.carry);
+                    out.extend_from_slice(&chunk[..cut]);
+                    self.carry.clear();
+                    self.carry.extend_from_slice(&chunk[cut..]);
+                    return (out, 0);
+                }
+            }
+        }
 
         self.carry.extend_from_slice(chunk);
+
+        // Zero-allocation clean-chunk fast path for small chunks.
+        if !self.redactor.has_any_match(&self.carry) {
+            let cut = floor_utf8_cut(&self.carry, self.carry.len().saturating_sub(self.keep));
+            if cut == 0 {
+                return (Vec::new(), 0);
+            }
+            let out = self.carry[..cut].to_vec();
+            let remaining = self.carry.len() - cut;
+            self.carry.copy_within(cut.., 0);
+            self.carry.truncate(remaining);
+            return (out, 0);
+        }
+
         let raw_intervals = self.redactor.find_intervals(&self.carry);
         let intervals = merge_intervals(
             raw_intervals
@@ -258,11 +388,24 @@ impl StreamRedactor<'_> {
             if let Some(&(start, _)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
                 cut = start;
             }
-        } else if let Some(&(_, end)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
-            // Match spans past `cut` and buffer reached cap: emit up to `cut`, keeping a
-            // synthetic prefix only for safe flushing, by snapping `cut` to `end.min(len - keep)`
-            // or flushing the whole matched span up to `cut` directly.
-            let _ = end;
+        } else if let Some(&(start, end)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
+            if end < self.carry.len() {
+                // Match already terminated inside `carry`; flush through `end` cleanly.
+                cut = end;
+            } else {
+                // Match reaches end of `carry` at `max_carry`. If it is a growing generic token,
+                // flush the full redacted span once and suppress its remaining continuation bytes
+                // on subsequent chunks so no suffix ever leaks in plaintext.
+                if let Some(m) = generic_tokens()
+                    .find_iter(&self.carry[start..])
+                    .find(|m| start + m.end() == self.carry.len())
+                {
+                    let allow_dash_underscore =
+                        self.carry[start + m.start()..].starts_with(b"AIza");
+                    self.suppress_generic_tail = Some(allow_dash_underscore);
+                }
+                cut = self.carry.len();
+            }
         }
         cut = floor_utf8_cut(&self.carry, cut);
         if cut == 0 {
@@ -668,5 +811,68 @@ mod tests {
         assert_eq!(s.push(b"ab"), (Vec::new(), 0));
         assert_eq!(s.push(b"cd"), (Vec::new(), 0));
         assert_eq!(s.finish(), (REDACTED_MARKER.as_bytes().to_vec(), 1));
+    }
+
+    #[test]
+    fn stream_redacts_unbounded_generic_token_without_tail_leak() {
+        let r = redactor_for(&[]);
+        // Exceeds max_carry (4096 bytes) for both [A-Za-z0-9] and AIza [A-Za-z0-9_-] tokens.
+        let sk_token = format!("sk_live_{}", "Z9".repeat(6_000));
+        let input = format!("before {sk_token} after");
+        for chunk_size in [128, 1024, 4096] {
+            let (out, n) = stream_all(&r, input.as_bytes(), chunk_size);
+            let out_str = String::from_utf8(out).expect("valid utf-8");
+            assert_eq!(out_str, "before [REDACTED] after", "chunk {chunk_size}");
+            assert_eq!(n, 1, "chunk {chunk_size}");
+        }
+
+        let aiza_token = format!("AIza{}", "A_-9".repeat(3_000));
+        let aiza_input = format!("k={aiza_token};ok");
+        let (out, n) = stream_all(&r, aiza_input.as_bytes(), 512);
+        assert_eq!(String::from_utf8(out).unwrap(), "k=[REDACTED];ok");
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn stream_handles_non_utf8_continuation_runs_without_unbounded_carry() {
+        let r = redactor_for(&["secret-value"]);
+        let mut s = r.stream();
+        let mut emitted = Vec::new();
+        let max_expected_carry = (s.keep.saturating_mul(4)).max(4096);
+        let chunk = vec![0x80u8; 1024];
+        for _ in 0..20 {
+            let (out, n) = s.push(&chunk);
+            assert_eq!(n, 0);
+            emitted.extend_from_slice(&out);
+            assert!(
+                s.carry.len() <= max_expected_carry,
+                "carry grew unboundedly to {}",
+                s.carry.len()
+            );
+        }
+        let (tail, n) = s.finish();
+        assert_eq!(n, 0);
+        emitted.extend_from_slice(&tail);
+        assert_eq!(emitted.len(), 20 * 1024);
+    }
+
+    #[test]
+    fn stream_large_chunk_fast_path_catches_cross_boundary_secrets_and_utf8() {
+        let secret = "SuperSecretBoundaryToken99";
+        let r = redactor_for(&[secret]);
+        // Construct chunks strictly larger than `keep` with a secret split across the chunk boundary
+        // and multi-byte UTF-8 emojis straddling the clean-chunk cut position.
+        let pad_a = "x".repeat(512);
+        let pad_b = "🚀".repeat(120);
+        let input = format!(
+            "{pad_a}{pad_b}{secret}{pad_a}sk_live_ABCDEFGHIJKLMNOPQRST{pad_b}"
+        );
+        let (expected, expected_n) = r.redact_str(&input);
+        let (out, n) = stream_all(&r, input.as_bytes(), 700);
+        let out_str = String::from_utf8(out).expect("utf-8 preserved across fast-path cut");
+        assert_eq!(out_str, expected);
+        assert_eq!(n, expected_n);
+        assert!(!out_str.contains(secret));
+        assert!(!out_str.contains("sk_live_"));
     }
 }

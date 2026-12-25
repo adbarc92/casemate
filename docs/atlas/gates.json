@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "gates": [
+    {
+      "id": "lease.G1",
+      "form": "bulkhead-lease",
+      "guards": ["I1", "I2", "I3"],
+      "check": "cargo test -p bulkhead-lease --quiet",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "shadow",
+      "fixHint": "Preserve monotonic lease attenuation, anti-splice block digests, atomic call budgets, and receipt chain verification in crates/bulkhead-lease.",
+      "timeoutMs": 120000,
+      "requires": ["Cargo.toml"],
+      "since": "2026-12-24"
+    },
+    {
+      "id": "packs.G1",
+      "form": "bulkhead-packs",
+      "guards": ["I1", "I2"],
+      "check": "cargo test -p bulkhead-packs --lib --quiet",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "shadow",
+      "fixHint": "Preserve fail-closed OpenAPI compilation, positive scalar JSON projection, and capability-URL rejection in crates/bulkhead-packs.",
+      "timeoutMs": 120000,
+      "requires": ["Cargo.toml"],
+      "since": "2026-12-24"
+    },
+    {
+      "id": "guard.G1",
+      "form": "bulkhead-guard",
+      "guards": ["I1", "I2"],
+      "check": "cargo test -p bulkhead-guard --quiet",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "shadow",
+      "fixHint": "Preserve multi-encoding streaming redaction (including generic token prefixes) and DNS-pinned SSRF IP blocking in crates/bulkhead-guard.",
+      "timeoutMs": 120000,
+      "requires": ["Cargo.toml"],
+      "since": "2026-12-24"
+    }
+  ]
+}

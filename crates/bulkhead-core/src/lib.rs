@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod canonical;
 pub mod error;
 pub mod secret;

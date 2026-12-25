@@ -836,9 +836,9 @@ impl BrokerState {
         let mut records: BTreeMap<String, StoredSecretRecord> = BTreeMap::new();
         for spec in &manifest.targets {
             for name in target_secret_names(spec) {
-                if !records.contains_key(&name) {
-                    let rec = self.store().get_secret_record(tenant, vault, &name)?;
-                    records.insert(name, rec);
+                if let std::collections::btree_map::Entry::Vacant(entry) = records.entry(name) {
+                    let rec = self.store().get_secret_record(tenant, vault, entry.key())?;
+                    entry.insert(rec);
                 }
             }
         }

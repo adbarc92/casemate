@@ -1,0 +1,106 @@
+{
+  "repo": "bulkhead",
+  "roadmap": "docs/ARCHITECTURE-V2.md",
+  "built_from": "eb4db98",
+  "updated": "2026-12-24",
+  "constraints": [
+    {
+      "id": "K1",
+      "rule": "Never run live Windows service installation (`sc.exe create`, `icacls.exe`) or live `bulkhead init` against host credentials autonomously (Tier 2 owner-only).",
+      "learned_from": "docs/SECURITY.md"
+    },
+    {
+      "id": "K2",
+      "rule": "Preserve `#![forbid(unsafe_code)]` across core, crypto, lease, packs, mcp, and cli crates; every PR passes `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.",
+      "learned_from": "Cargo.toml"
+    },
+    {
+      "id": "K3",
+      "rule": "Keep Atlas v2 gates in shadow mode until the ledger proves clean runs and Alex promotes them.",
+      "learned_from": "docs/atlas/atlas.json"
+    }
+  ],
+  "omitted": [
+    {
+      "item": "v1-and-v2.0-core",
+      "why": "Landed on feat/bulkhead-v1 (eb4db98, 204/204 tests green)."
+    }
+  ],
+  "nodes": [
+    {
+      "id": "B-v2-1-hardening",
+      "title": "Bulkhead v2.1: hardened offline Windows service scaffold, 10x perf-audit on guard/packs, Atlas v2 shadow Forms + sabotage fixtures, SECURITY.md, verify-bulkhead skill",
+      "kind": "task",
+      "status": "doing",
+      "exec_class": "autonomous",
+      "source": "docs/ARCHITECTURE-V2.md",
+      "deps": [],
+      "writes": [
+        "crates/bulkhead-guard/",
+        "crates/bulkhead-packs/",
+        "crates/bulkhead-mcp/",
+        "crates/bulkhead-cli/",
+        "docs/SECURITY.md",
+        "docs/work-graph.json",
+        "docs/atlas/",
+        ".atlas/",
+        ".agents/skills/verify-bulkhead/"
+      ],
+      "done_when": "cargo test --workspace and cargo clippy --workspace --all-targets -- -D warnings pass with 0 warnings; frozen 10x perf_oracle records verified before/after speedups; Atlas v2 lint, gates run --where ci, parity, and sabotage fixtures pass; cross-family Codex Astra review passes.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && node .atlas/atlas.mjs lint && node .atlas/atlas.mjs gates run --where ci --json > outcomes.json && node .atlas/atlas.mjs parity --outcomes outcomes.json",
+      "undo": "cheap",
+      "size": "M"
+    },
+    {
+      "id": "D-remote-publish",
+      "title": "Create GitHub remote (adbarc92/bulkhead), confirm visibility, and push main",
+      "kind": "decision",
+      "status": "todo",
+      "exec_class": "computer-only",
+      "requires_gate": ["web-ui"],
+      "source": "docs/STATUS.md#open--owner-tier-2-actions",
+      "deps": [
+        {
+          "on": "B-v2-1-hardening",
+          "hard": false,
+          "why": "Prefer pushing after v2.1 hardening lands on local main."
+        }
+      ],
+      "writes": ["outside:github-repo-adbarc92-bulkhead"],
+      "done_when": "Remote repository exists with owner-selected visibility and main is pushed.",
+      "verify": "git remote -v && git ls-remote origin refs/heads/main",
+      "undo": "wide",
+      "size": "S",
+      "open": ["Should adbarc92/bulkhead launch public (Apache-2.0) or private first?"],
+      "decision_card": {
+        "options": {
+          "A": "Create private adbarc92/bulkhead first, push main",
+          "B": "Create public Apache-2.0 adbarc92/bulkhead immediately"
+        },
+        "default": "A",
+        "blast_radius": "repo"
+      }
+    },
+    {
+      "id": "D-win-service-install",
+      "title": "Run generated NT SERVICE\\bulkhead installer script in elevated PowerShell",
+      "kind": "gate",
+      "status": "todo",
+      "exec_class": "computer-only",
+      "requires_gate": ["prod-deploy"],
+      "source": "docs/STATUS.md#open--owner-tier-2-actions",
+      "deps": [
+        {
+          "on": "B-v2-1-hardening",
+          "hard": true,
+          "why": "Uses the hardened offline-verified service install-script scaffold."
+        }
+      ],
+      "writes": ["outside:windows-nt-service-bulkhead"],
+      "done_when": "NT SERVICE\\bulkhead is installed with locked-down ACLs and `bulkhead service status` confirms service custody.",
+      "verify": "sc.exe query bulkhead && bulkhead service status",
+      "undo": "wide",
+      "size": "S"
+    }
+  ]
+}

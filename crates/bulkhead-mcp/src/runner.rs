@@ -68,10 +68,7 @@ pub struct PinnedRunOutput {
 
 fn normalized_exe_name(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let base = raw
-        .rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or(&raw);
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(&raw);
     base.to_ascii_lowercase()
 }
 

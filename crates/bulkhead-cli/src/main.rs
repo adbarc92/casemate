@@ -6,6 +6,7 @@ mod keys;
 mod local;
 mod manifest;
 mod remote;
+mod service_scaffold;
 mod v2;
 
 use anyhow::Result;

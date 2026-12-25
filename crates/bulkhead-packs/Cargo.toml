@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 bulkhead-core = { path = "../bulkhead-core" }
 bulkhead-guard = { path = "../bulkhead-guard" }
 regex.workspace = true

@@ -1,7 +1,120 @@
 use crate::{AuthPlacement, CapabilityPack, PackError, PackOperation, PackRiskClass, PackTrustTier};
-use serde_json::Value;
-use std::collections::BTreeSet;
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 use url::Url;
+
+#[derive(Deserialize)]
+struct OpenApiDoc {
+    #[serde(default)]
+    info: Option<OpenApiInfo>,
+    #[serde(default)]
+    servers: Option<Vec<OpenApiServer>>,
+    #[serde(default)]
+    paths: Option<BTreeMap<String, OpenApiPathEntry>>,
+    #[serde(default)]
+    components: Option<OpenApiComponents>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OpenApiPathEntry {
+    Item(Box<OpenApiPathItem>),
+    Extension(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct OpenApiInfo {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiServer {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiComponents {
+    #[serde(default)]
+    schemas: HashMap<String, OpenApiSchema>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiParam {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiPathItem {
+    #[serde(default)]
+    parameters: Option<Vec<OpenApiParam>>,
+    #[serde(default)]
+    get: Option<OpenApiOperation>,
+    #[serde(default)]
+    head: Option<OpenApiOperation>,
+    #[serde(default)]
+    post: Option<OpenApiOperation>,
+    #[serde(default)]
+    put: Option<OpenApiOperation>,
+    #[serde(default)]
+    patch: Option<OpenApiOperation>,
+    #[serde(default)]
+    delete: Option<OpenApiOperation>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiOperation {
+    #[serde(rename = "operationId", default)]
+    operation_id: Option<String>,
+    #[serde(default)]
+    parameters: Option<Vec<OpenApiParam>>,
+    #[serde(default)]
+    responses: Option<HashMap<String, OpenApiResponse>>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiResponse {
+    #[serde(default)]
+    content: Option<HashMap<String, OpenApiMediaType>>,
+}
+
+#[derive(Deserialize)]
+struct OpenApiMediaType {
+    #[serde(default)]
+    schema: Option<OpenApiSchema>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SchemaType {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl SchemaType {
+    fn primary(&self) -> Option<&str> {
+        match self {
+            SchemaType::Single(s) => Some(s.as_str()),
+            SchemaType::Multiple(list) => list.iter().map(String::as_str).find(|&t| t != "null"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenApiSchema {
+    #[serde(rename = "$ref", default)]
+    ref_str: Option<String>,
+    #[serde(rename = "type", default)]
+    schema_type: Option<SchemaType>,
+    #[serde(default)]
+    items: Option<Box<OpenApiSchema>>,
+    #[serde(default)]
+    properties: Option<HashMap<String, OpenApiSchema>>,
+}
 
 const MINT_KEYWORDS: &[&str] = &[
     "token",
@@ -36,6 +149,29 @@ const SENSITIVE_FIELD_KEYWORDS: &[&str] = &[
     "credential",
 ];
 
+fn build_ci_dfa(patterns: &[&str]) -> AhoCorasick {
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .kind(Some(AhoCorasickKind::DFA))
+        .build(patterns)
+        .expect("static keyword DFA is valid")
+}
+
+fn mint_dfa() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| build_ci_dfa(MINT_KEYWORDS))
+}
+
+fn external_dfa() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| build_ci_dfa(EXTERNAL_KEYWORDS))
+}
+
+fn sensitive_field_dfa() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| build_ci_dfa(SENSITIVE_FIELD_KEYWORDS))
+}
+
 /// Maximum OpenAPI input size accepted by the compiler (4 MiB) to prevent OOM DoS.
 pub const MAX_OPENAPI_BYTES: usize = 4 * 1024 * 1024;
 
@@ -47,25 +183,19 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
     if pack_id.trim().is_empty() {
         return Err(PackError::InvalidPack("pack_id must not be empty"));
     }
-    let root: Value = serde_json::from_str(openapi_json)?;
-    let obj = root
-        .as_object()
-        .ok_or(PackError::InvalidOpenApi("root must be a JSON object"))?;
+    let doc: OpenApiDoc = serde_json::from_str(openapi_json)?;
 
-    let version = obj
-        .get("info")
-        .and_then(|v| v.get("version"))
-        .and_then(Value::as_str)
+    let version = doc
+        .info
+        .and_then(|v| v.version)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("0.1.0")
-        .to_owned();
+        .unwrap_or_else(|| "0.1.0".to_owned());
 
-    let server_url_str = obj
-        .get("servers")
-        .and_then(Value::as_array)
+    let server_url_str = doc
+        .servers
+        .as_deref()
         .and_then(|arr| arr.first())
-        .and_then(|s| s.get("url"))
-        .and_then(Value::as_str)
+        .and_then(|s| s.url.as_deref())
         .ok_or(PackError::InvalidOpenApi("missing servers[0].url"))?;
 
     let parsed = Url::parse(server_url_str).map_err(|_| PackError::InvalidOrigin)?;
@@ -82,16 +212,28 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
     };
 
     let base_path = parsed.path().trim_end_matches('/');
-    let paths_obj = obj
-        .get("paths")
-        .and_then(Value::as_object)
+    let paths_obj = doc
+        .paths
+        .as_ref()
         .ok_or(PackError::InvalidOpenApi("missing paths object"))?;
+    let empty_schemas: HashMap<String, OpenApiSchema> = HashMap::new();
+    let schemas = doc
+        .components
+        .as_ref()
+        .map(|c| &c.schemas)
+        .unwrap_or(&empty_schemas);
 
-    let mut operations = Vec::new();
-    let mut seen_ids = BTreeSet::new();
+    let mut operations = Vec::with_capacity(paths_obj.len() * 2);
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(paths_obj.len() * 2);
+    let mut ref_projection_cache: HashMap<&str, Vec<String>> = HashMap::new();
+    let mint = mint_dfa();
+    let external = external_dfa();
 
-    for (raw_path, path_item) in paths_obj {
-        let Some(item_obj) = path_item.as_object() else {
+    for (raw_path, entry) in paths_obj {
+        if raw_path.starts_with("x-") {
+            continue;
+        }
+        let OpenApiPathEntry::Item(item_obj) = entry else {
             continue;
         };
         let path_template = if base_path.is_empty() || base_path == "/" {
@@ -103,47 +245,49 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
             return Err(PackError::InvalidOpenApi("path template must start with /"));
         }
 
-        let path_level_params = extract_params(item_obj.get("parameters"));
+        let path_level_params = extract_params(item_obj.parameters.as_deref());
+        let path_is_mint = mint.is_match(path_template.as_bytes());
+        let path_is_external = external.is_match(path_template.as_bytes());
 
-        for method_key in ["get", "head", "post", "put", "patch", "delete"] {
-            let Some(op_val) = item_obj.get(method_key) else {
+        let method_ops = [
+            ("get", "GET", item_obj.get.as_ref()),
+            ("head", "HEAD", item_obj.head.as_ref()),
+            ("post", "POST", item_obj.post.as_ref()),
+            ("put", "PUT", item_obj.put.as_ref()),
+            ("patch", "PATCH", item_obj.patch.as_ref()),
+            ("delete", "DELETE", item_obj.delete.as_ref()),
+        ];
+
+        for (method_key, method_upper, op_opt) in method_ops {
+            let Some(op_obj) = op_opt else {
                 continue;
             };
-            let Some(op_obj) = op_val.as_object() else {
-                continue;
-            };
 
-            let method = method_key.to_ascii_uppercase();
             let raw_id = op_obj
-                .get("operationId")
-                .and_then(Value::as_str)
+                .operation_id
+                .as_deref()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| normalize_op_id(pack_id, method_key, &path_template));
 
-            let op_id = if seen_ids.insert(raw_id.clone()) {
-                raw_id
-            } else {
+            if !seen_ids.insert(raw_id.clone()) {
                 return Err(PackError::DuplicateOperation(raw_id));
-            };
+            }
+            let op_id = raw_id;
 
             let mut params = path_level_params.clone();
-            for p in extract_params(op_obj.get("parameters")) {
-                if !params.contains(&p) {
-                    params.push(p);
-                }
-            }
-            params.sort();
+            params.extend(extract_params(op_obj.parameters.as_deref()));
+            params.sort_unstable();
+            params.dedup();
 
-            let combined_lower = format!("{} {}", op_id.to_ascii_lowercase(), path_template.to_ascii_lowercase());
-            let is_mint = MINT_KEYWORDS.iter().any(|kw| combined_lower.contains(kw));
+            let is_mint = path_is_mint || mint.is_match(op_id.as_bytes());
 
             let (risk_class, step_up, denied_by_default) = if is_mint {
                 (PackRiskClass::MintsCredential, true, true)
-            } else if method == "DELETE" {
+            } else if method_upper == "DELETE" {
                 (PackRiskClass::Destructive, true, false)
-            } else if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
-                let is_external = EXTERNAL_KEYWORDS.iter().any(|kw| combined_lower.contains(kw));
+            } else if matches!(method_upper, "POST" | "PUT" | "PATCH") {
+                let is_external = path_is_external || external.is_match(op_id.as_bytes());
                 if is_external {
                     (PackRiskClass::ExternalVisible, true, false)
                 } else {
@@ -153,7 +297,8 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
                 (PackRiskClass::ReadOnly, false, false)
             };
 
-            let mut response_projection = extract_projection(&root, op_obj);
+            let mut response_projection =
+                extract_projection(schemas, op_obj, &mut ref_projection_cache);
             if response_projection.is_empty() && !denied_by_default {
                 // Fail-closed: if no safe schema fields can be derived, deny by default rather than exposing raw response.
                 response_projection.push("id".to_owned());
@@ -161,7 +306,7 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
 
             operations.push(PackOperation {
                 id: op_id,
-                method,
+                method: method_upper.to_owned(),
                 path_template: path_template.clone(),
                 risk_class,
                 step_up,
@@ -203,42 +348,64 @@ fn normalize_op_id(pack_id: &str, method: &str, path: &str) -> String {
     format!("{pack_id}.{method}.{}", cleaned.join("."))
 }
 
-fn extract_params(params_val: Option<&Value>) -> Vec<String> {
-    let Some(arr) = params_val.and_then(Value::as_array) else {
+fn extract_params(params_val: Option<&[OpenApiParam]>) -> Vec<String> {
+    let Some(arr) = params_val else {
         return Vec::new();
     };
     arr.iter()
-        .filter_map(|p| p.get("name").and_then(Value::as_str).map(ToOwned::to_owned))
+        .filter_map(|p| p.name.clone())
         .collect()
 }
 
 fn is_sensitive_field(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SENSITIVE_FIELD_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    sensitive_field_dfa().is_match(name.as_bytes())
 }
 
-fn extract_projection(root: &Value, op_obj: &serde_json::Map<String, Value>) -> Vec<String> {
-    let Some(responses) = op_obj.get("responses").and_then(Value::as_object) else {
+fn extract_projection<'a>(
+    schemas: &'a HashMap<String, OpenApiSchema>,
+    op_obj: &'a OpenApiOperation,
+    ref_cache: &mut HashMap<&'a str, Vec<String>>,
+) -> Vec<String> {
+    let Some(responses) = op_obj.responses.as_ref() else {
         return Vec::new();
     };
     let resp = responses.get("200").or_else(|| responses.get("201"));
     let Some(schema) = resp
-        .and_then(|r| r.get("content"))
+        .and_then(|r| r.content.as_ref())
         .and_then(|c| c.get("application/json"))
-        .and_then(|m| m.get("schema"))
+        .and_then(|m| m.schema.as_ref())
     else {
         return Vec::new();
     };
 
+    if let Some(ref_str) = schema.ref_str.as_deref() {
+        let is_resolvable = ref_str
+            .strip_prefix("#/components/schemas/")
+            .is_some_and(|name| schemas.contains_key(name));
+        if is_resolvable {
+            if let Some(cached) = ref_cache.get(ref_str) {
+                return cached.clone();
+            }
+            let mut paths = BTreeSet::new();
+            collect_schema_paths(schemas, schema, "", 0, &mut paths);
+            let collected: Vec<String> = paths.into_iter().collect();
+            ref_cache.insert(ref_str, collected.clone());
+            return collected;
+        }
+    }
+
     let mut paths = BTreeSet::new();
-    collect_schema_paths(root, schema, "", 0, &mut paths);
+    collect_schema_paths(schemas, schema, "", 0, &mut paths);
     paths.into_iter().collect()
 }
 
-fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
-    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
-        if let Some(ptr) = ref_str.strip_prefix('#') {
-            if let Some(target) = root.pointer(ptr) {
+fn resolve_schema<'a>(
+    schemas: &'a HashMap<String, OpenApiSchema>,
+    schema: &'a OpenApiSchema,
+) -> &'a OpenApiSchema {
+    if let Some(ref_str) = schema.ref_str.as_deref() {
+        if let Some(name) = ref_str.strip_prefix("#/components/schemas/") {
+            if let Some(target) = schemas.get(name) {
                 return target;
             }
         }
@@ -247,8 +414,8 @@ fn resolve_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
 }
 
 fn collect_schema_paths(
-    root: &Value,
-    schema: &Value,
+    schemas: &HashMap<String, OpenApiSchema>,
+    schema: &OpenApiSchema,
     prefix: &str,
     depth: usize,
     out: &mut BTreeSet<String>,
@@ -256,22 +423,22 @@ fn collect_schema_paths(
     if depth > 3 {
         return;
     }
-    let resolved = resolve_schema(root, schema);
-    let schema_type = resolved.get("type").and_then(Value::as_str);
+    let resolved = resolve_schema(schemas, schema);
+    let schema_type = resolved.schema_type.as_ref().and_then(SchemaType::primary);
 
     if schema_type == Some("array") {
-        if let Some(items) = resolved.get("items") {
+        if let Some(items) = resolved.items.as_deref() {
             let next_prefix = if prefix.is_empty() {
                 String::new()
             } else {
                 format!("{prefix}[]")
             };
-            collect_schema_paths(root, items, &next_prefix, depth + 1, out);
+            collect_schema_paths(schemas, items, &next_prefix, depth + 1, out);
         }
         return;
     }
 
-    if let Some(props) = resolved.get("properties").and_then(Value::as_object) {
+    if let Some(props) = resolved.properties.as_ref() {
         for (prop_name, prop_schema) in props {
             if is_sensitive_field(prop_name) {
                 continue;
@@ -281,15 +448,15 @@ fn collect_schema_paths(
             } else {
                 format!("{prefix}.{prop_name}")
             };
-            let prop_resolved = resolve_schema(root, prop_schema);
-            let prop_type = prop_resolved.get("type").and_then(Value::as_str);
-            if prop_type == Some("object") && prop_resolved.get("properties").is_some() {
-                collect_schema_paths(root, prop_resolved, &full, depth + 1, out);
+            let prop_resolved = resolve_schema(schemas, prop_schema);
+            let prop_type = prop_resolved.schema_type.as_ref().and_then(SchemaType::primary);
+            if prop_type == Some("object") && prop_resolved.properties.is_some() {
+                collect_schema_paths(schemas, prop_resolved, &full, depth + 1, out);
             } else if prop_type == Some("array") {
-                if let Some(items) = prop_resolved.get("items") {
-                    let item_res = resolve_schema(root, items);
-                    if item_res.get("properties").is_some() {
-                        collect_schema_paths(root, item_res, &format!("{full}[]"), depth + 1, out);
+                if let Some(items) = prop_resolved.items.as_deref() {
+                    let item_res = resolve_schema(schemas, items);
+                    if item_res.properties.is_some() {
+                        collect_schema_paths(schemas, item_res, &format!("{full}[]"), depth + 1, out);
                     } else {
                         out.insert(format!("{full}[]"));
                     }
@@ -388,6 +555,67 @@ mod tests {
         assert!(matches!(
             compile_openapi_json("bad", &doc.to_string()),
             Err(PackError::InvalidOrigin)
+        ));
+    }
+
+    #[test]
+    fn supports_openapi_31_nullable_types_path_extensions_ref_cache_and_size_cap() {
+        let doc = json!({
+            "openapi": "3.1.0",
+            "servers": [{ "url": "https://api.v31.example" }],
+            "components": {
+                "schemas": {
+                    "Item": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "id": { "type": ["string", "null"] },
+                            "label": { "type": ["string", "null"] },
+                            "access_token": { "type": "string" }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "x-internal-meta": { "owner": "platform" },
+                "/a": {
+                    "get": {
+                        "operationId": "v31.a",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Item" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/b": {
+                    "get": {
+                        "operationId": "v31.b",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Item" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let pack = compile_openapi_json("v31", &doc.to_string()).expect("compiles cleanly");
+        assert_eq!(pack.operations.len(), 2);
+        assert_eq!(pack.operation("v31.a").unwrap().response_projection, vec!["id", "label"]);
+        assert_eq!(pack.operation("v31.b").unwrap().response_projection, vec!["id", "label"]);
+
+        let oversized = " ".repeat(MAX_OPENAPI_BYTES + 1);
+        assert!(matches!(
+            compile_openapi_json("big", &oversized),
+            Err(PackError::InvalidOpenApi(_))
         ));
     }
 }

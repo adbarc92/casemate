@@ -1,0 +1,242 @@
+//! Offline-tested Windows service installer & rollback scaffold for `NT SERVICE\bulkhead`.
+//!
+//! Emits auditable PowerShell scripts only; never touches the live Windows Service Control Manager.
+
+use anyhow::{bail, Result};
+use bulkhead_lease::WindowsServiceDescriptor;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsServiceScaffold {
+    pub service_name: String,
+    pub principal: String,
+    pub bin_path: String,
+    pub data_dir: String,
+}
+
+impl WindowsServiceScaffold {
+    pub fn new(bin_path: impl Into<String>, data_dir: impl Into<String>) -> Result<Self> {
+        let bin_path = bin_path.into();
+        let data_dir = data_dir.into();
+        validate_windows_path("bin_path", &bin_path)?;
+        validate_windows_path("data_dir", &data_dir)?;
+        let desc = WindowsServiceDescriptor::default();
+        Ok(Self {
+            service_name: desc.service_name.to_string(),
+            principal: desc.principal.to_string(),
+            bin_path,
+            data_dir,
+        })
+    }
+
+    pub fn for_uninstall(data_dir: impl Into<String>) -> Result<Self> {
+        let data_dir = data_dir.into();
+        validate_windows_path("data_dir", &data_dir)?;
+        let desc = WindowsServiceDescriptor::default();
+        Ok(Self {
+            service_name: desc.service_name.to_string(),
+            principal: desc.principal.to_string(),
+            bin_path: String::new(),
+            data_dir,
+        })
+    }
+
+    /// Render an idempotent, `-WhatIf`-capable PowerShell installer for `NT SERVICE\bulkhead`.
+    pub fn render_install_ps1(&self) -> String {
+        format!(
+            r#"# Bulkhead Windows Service Installer (Owner Tier-2 — run in elevated PowerShell)
+# Offline-generated scaffold: supports -WhatIf dry-run preview without modifying Windows services.
+[CmdletBinding(SupportsShouldProcess = $true)]
+param()
+
+$ErrorActionPreference = 'Stop'
+$ServiceName = '{svc}'
+$Principal   = '{principal}'
+$BinPath     = '{bin_path}'
+$DataDir     = '{data_dir}'
+$KeysDir     = Join-Path $DataDir 'keys'
+$DbPath      = Join-Path $DataDir 'bulkhead.db'
+$ScPath      = Join-Path $env:SystemRoot 'System32\sc.exe'
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$winPrincipal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $WhatIfPreference -and -not $winPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
+    throw "Elevated Administrator PowerShell is required to install $Principal."
+}}
+
+if ($PSCmdlet.ShouldProcess($DataDir, "Create locked-down data/keys directories")) {{
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $KeysDir | Out-Null
+}}
+
+$BinCommand = "`"$BinPath`" serve --db `"$DbPath`" --keys-dir `"$KeysDir`""
+$EscapedBinCommand = $BinCommand.Replace('"', '\"')
+if ($PSCmdlet.ShouldProcess($ServiceName, "Configure $Principal service ($BinCommand)")) {{
+    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {{
+        if ($existing.Status -ne 'Stopped') {{ Stop-Service -Name $ServiceName -Force }}
+        $ScVerb = 'config'
+    }} else {{
+        $ScVerb = 'create'
+    }}
+    $ScArgs = "$ScVerb $ServiceName binPath= `"$EscapedBinCommand`" start= auto obj= `"$Principal`" DisplayName= `"Bulkhead Agent Custody Broker`""
+    $proc = Start-Process -FilePath $ScPath -ArgumentList $ScArgs -NoNewWindow -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {{ throw "sc.exe $ScVerb failed with exit $($proc.ExitCode)" }}
+    sc.exe sidtype $ServiceName unrestricted | Out-Null
+    if ($LASTEXITCODE -ne 0) {{ throw "sc.exe sidtype failed with exit $LASTEXITCODE" }}
+}}
+
+if ($PSCmdlet.ShouldProcess($DataDir, "Lock ACLs to $Principal and SYSTEM only")) {{
+    icacls.exe $DataDir /inheritance:r /grant:r "${{Principal}}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {{ throw "icacls.exe failed with exit $LASTEXITCODE" }}
+}}
+
+Write-Host "Configured $Principal (service '$ServiceName') with locked-down data directory $DataDir"
+"#,
+            svc = self.service_name,
+            principal = self.principal,
+            bin_path = self.bin_path,
+            data_dir = self.data_dir,
+        )
+    }
+
+    /// Render a matching rollback / uninstall script (preserves vault data unless `-PurgeData`).
+    pub fn render_uninstall_ps1(&self) -> String {
+        format!(
+            r#"# Bulkhead Windows Service Uninstaller (Owner Tier-2 — run in elevated PowerShell)
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [switch]$PurgeData
+)
+
+$ErrorActionPreference = 'Stop'
+$ServiceName = '{svc}'
+$DataDir     = '{data_dir}'
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$winPrincipal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $WhatIfPreference -and -not $winPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
+    throw "Elevated Administrator PowerShell is required to uninstall $ServiceName."
+}}
+
+if ($PSCmdlet.ShouldProcess($ServiceName, "Stop and delete Windows service")) {{
+    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {{
+        if ($existing.Status -ne 'Stopped') {{ Stop-Service -Name $ServiceName -Force }}
+        sc.exe delete $ServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0) {{ throw "sc.exe delete failed with exit $LASTEXITCODE" }}
+    }}
+}}
+
+if ($PurgeData -and (Test-Path -LiteralPath $DataDir)) {{
+    if ($PSCmdlet.ShouldProcess($DataDir, "Delete Bulkhead vault data directory")) {{
+        Remove-Item -LiteralPath $DataDir -Recurse -Force
+    }}
+}}
+"#,
+            svc = self.service_name,
+            data_dir = self.data_dir,
+        )
+    }
+}
+
+/// Strict ASCII allowlist for Windows drive-anchored paths embedded into PowerShell scripts.
+/// Rejects all non-ASCII (including Unicode smart quotes U+2018..U+201B which PowerShell lexes
+/// as string delimiters), PowerShell metacharacters, wildcards, UNC paths, trailing backslashes,
+/// drive roots (e.g. `C:\`), empty segments, and `.` / `..` traversal components.
+fn validate_windows_path(label: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if trimmed != raw {
+        bail!("{label} must not have leading or trailing whitespace");
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        bail!("{label} must be an absolute ASCII Windows drive path (e.g. C:\\ProgramData\\Bulkhead)");
+    }
+    if raw.ends_with('\\') {
+        bail!("{label} must not be a drive root or end with a trailing backslash");
+    }
+    let rest = &raw[3..];
+    if !rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-' | b'\\'))
+    {
+        bail!("{label} contains disallowed characters outside [A-Za-z0-9 ._\\-]");
+    }
+    for segment in rest.split('\\') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            bail!("{label} contains empty or traversal path segment");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_hardened_install_and_uninstall_scripts_offline() {
+        let scaffold = WindowsServiceScaffold::new(
+            r"C:\Program Files\Bulkhead\bulkhead.exe",
+            r"C:\ProgramData\Bulkhead",
+        )
+        .expect("valid paths");
+        let install = scaffold.render_install_ps1();
+        assert!(install.contains("SupportsShouldProcess = $true"));
+        assert!(install.contains("$Principal   = 'NT SERVICE\\bulkhead'"));
+        assert!(install.contains("Start-Process -FilePath $ScPath -ArgumentList $ScArgs"));
+        assert!(install.contains("$EscapedBinCommand = $BinCommand.Replace('\"', '\\\"')"));
+        assert!(install.contains("sc.exe sidtype $ServiceName unrestricted"));
+        assert!(install.contains("icacls.exe $DataDir /inheritance:r /grant:r"));
+        assert!(install.contains("WindowsBuiltInRole]::Administrator"));
+
+        let uninstall_scaffold =
+            WindowsServiceScaffold::for_uninstall(r"C:\ProgramData\Bulkhead").expect("valid dir");
+        let uninstall = uninstall_scaffold.render_uninstall_ps1();
+        assert!(uninstall.contains("WindowsBuiltInRole]::Administrator"));
+        assert!(uninstall.contains("sc.exe delete $ServiceName"));
+        assert!(uninstall.contains("[switch]$PurgeData"));
+    }
+
+    #[test]
+    fn rejects_powershell_injection_and_traversal_fail_closed() {
+        for bad in [
+            "",
+            "   ",
+            r"C:\Bulkhead\bulkhead.exe'; Start-Process calc; #",
+            "C:\\Bulkhead\\a\u{2018} + (Start-Process calc) + \u{2018}",
+            "C:\\Bulkhead\\a\u{2019} + (Start-Process calc) + \u{2019}",
+            "C:\\Bulkhead\\a\u{201A} + (Start-Process calc) + \u{201A}",
+            "C:\\Bulkhead\\a\u{201B} + (Start-Process calc) + \u{201B}",
+            "C:\\Bulkhead\\$(whoami)\\bulkhead.exe",
+            "C:\\Bulkhead\\bin\nInvoke-Expression x",
+            r"C:\Bulkhead\..\Windows\System32\cmd.exe",
+            r"C:\Bulkhead\.\bulkhead.exe",
+            r"C:\Bulkhead\\bulkhead.exe",
+            r"C:\",
+            r"C:\ProgramData\Bulkhead\",
+            r"\\server\share\bulkhead.exe",
+            r"relative\bulkhead.exe",
+            r"C:\Bulkhead\*.exe",
+            r"C:\Bulkhead\%TEMP%\bulkhead.exe",
+            r"C:\Bulkhead\`test.exe",
+            r"C:\Bulkhead\a|b.exe",
+        ] {
+            assert!(
+                WindowsServiceScaffold::new(bad, r"C:\ProgramData\Bulkhead").is_err(),
+                "expected rejection for bin_path={bad:?}"
+            );
+            assert!(
+                WindowsServiceScaffold::new(r"C:\Bulkhead\bulkhead.exe", bad).is_err(),
+                "expected rejection for data_dir={bad:?}"
+            );
+            assert!(
+                WindowsServiceScaffold::for_uninstall(bad).is_err(),
+                "expected rejection for for_uninstall data_dir={bad:?}"
+            );
+        }
+    }
+}

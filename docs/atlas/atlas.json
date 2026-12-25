@@ -1,0 +1,102 @@
+{
+  "version": 2,
+  "kitVersion": "2.0.0",
+  "modules": [
+    {
+      "name": "bulkhead-adapters",
+      "globs": [
+        "crates/bulkhead-adapters/**"
+      ],
+      "packages": [
+        "bulkhead-adapters"
+      ]
+    },
+    {
+      "name": "bulkhead-cli",
+      "globs": [
+        "crates/bulkhead-cli/**"
+      ],
+      "packages": [
+        "bulkhead-cli"
+      ]
+    },
+    {
+      "name": "bulkhead-core",
+      "globs": [
+        "crates/bulkhead-core/**"
+      ],
+      "packages": [
+        "bulkhead-core"
+      ]
+    },
+    {
+      "name": "bulkhead-crypto",
+      "globs": [
+        "crates/bulkhead-crypto/**"
+      ],
+      "packages": [
+        "bulkhead-crypto"
+      ]
+    },
+    {
+      "name": "bulkhead-guard",
+      "globs": [
+        "crates/bulkhead-guard/**"
+      ],
+      "packages": [
+        "bulkhead-guard"
+      ]
+    },
+    {
+      "name": "bulkhead-lease",
+      "globs": [
+        "crates/bulkhead-lease/**"
+      ],
+      "packages": [
+        "bulkhead-lease"
+      ]
+    },
+    {
+      "name": "bulkhead-mcp",
+      "globs": [
+        "crates/bulkhead-mcp/**"
+      ],
+      "packages": [
+        "bulkhead-mcp"
+      ]
+    },
+    {
+      "name": "bulkhead-packs",
+      "globs": [
+        "crates/bulkhead-packs/**"
+      ],
+      "packages": [
+        "bulkhead-packs"
+      ]
+    },
+    {
+      "name": "bulkhead-server",
+      "globs": [
+        "crates/bulkhead-server/**"
+      ],
+      "packages": [
+        "bulkhead-server"
+      ]
+    },
+    {
+      "name": "bulkhead-store",
+      "globs": [
+        "crates/bulkhead-store/**"
+      ],
+      "packages": [
+        "bulkhead-store"
+      ]
+    }
+  ],
+  "checks": {
+    "docs": "shadow",
+    "formchange": "shadow",
+    "lint": "shadow",
+    "duty": "shadow"
+  }
+}

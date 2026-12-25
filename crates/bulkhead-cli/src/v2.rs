@@ -288,19 +288,13 @@ pub fn service(cmd: ServiceCmd) -> Result<()> {
             }))
         }
         ServiceCmd::InstallScript { bin_path, data_dir } => {
-            let script = format!(
-                r#"# Bulkhead Windows Service Installer (Owner Tier-2 — run in elevated PowerShell)
-$ErrorActionPreference = 'Stop'
-$BinPath = '{bin_path}'
-$DataDir = '{data_dir}'
-New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
-sc.exe create bulkhead binPath= "`"$BinPath`" serve --db `"$DataDir\bulkhead.db`" --keys-dir `"$DataDir\keys`"" start= auto obj= "NT SERVICE\bulkhead" DisplayName= "Bulkhead Agent Custody Broker"
-sc.exe sidtype bulkhead unrestricted
-icacls.exe $DataDir /inheritance:r /grant:r "NT SERVICE\bulkhead:(OI)(CI)F" "SYSTEM:(OI)(CI)F"
-Write-Host "Installed NT SERVICE\bulkhead with locked-down data directory $DataDir"
-"#
-            );
-            println!("{script}");
+            let scaffold = crate::service_scaffold::WindowsServiceScaffold::new(bin_path, data_dir)?;
+            println!("{}", scaffold.render_install_ps1());
+            Ok(())
+        }
+        ServiceCmd::UninstallScript { data_dir } => {
+            let scaffold = crate::service_scaffold::WindowsServiceScaffold::for_uninstall(data_dir)?;
+            println!("{}", scaffold.render_uninstall_ps1());
             Ok(())
         }
     }

@@ -169,7 +169,7 @@ pub enum Command {
     /// Run the zero-ambient-authority MCP JSON-RPC 2.0 stdio server for IDEs and agents.
     #[command(subcommand)]
     Mcp(McpCmd),
-    /// Inspect OS custody assurance or emit the NT SERVICE\bulkhead installer script.
+    /// Inspect OS custody assurance or emit NT SERVICE\bulkhead install/uninstall scripts.
     #[command(subcommand)]
     Service(ServiceCmd),
     /// Verify Ed25519-signed receipt chains and independent truncation checkpoints.
@@ -381,6 +381,11 @@ pub enum ServiceCmd {
     InstallScript {
         #[arg(long, default_value = "C:\\Program Files\\Bulkhead\\bulkhead.exe")]
         bin_path: String,
+        #[arg(long, default_value = "C:\\ProgramData\\Bulkhead")]
+        data_dir: String,
+    },
+    /// Print a hardened owner-run PowerShell rollback/uninstall script for NT SERVICE\bulkhead.
+    UninstallScript {
         #[arg(long, default_value = "C:\\ProgramData\\Bulkhead")]
         data_dir: String,
     },
