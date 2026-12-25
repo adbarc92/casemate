@@ -73,7 +73,7 @@ if ($PSCmdlet.ShouldProcess($DataDir, "Create locked-down data/keys directories"
         $hasValidMarker = $false
         if (Test-Path -LiteralPath $MarkerPath -PathType Leaf) {{
             $mItem = Get-Item -LiteralPath $MarkerPath -Force
-            if ((($mItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and ((Get-Content -LiteralPath $MarkerPath -Raw).Trim() -eq 'bulkhead-managed-data-dir')) {{
+            if ((($mItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and [string]::Equals([IO.File]::ReadAllText($MarkerPath), 'bulkhead-managed-data-dir', [StringComparison]::Ordinal)) {{
                 $hasValidMarker = $true
             }}
         }}
@@ -103,8 +103,8 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Configure $Principal service ($BinCom
     if ($LASTEXITCODE -ne 0) {{ throw "sc.exe sidtype failed with exit $LASTEXITCODE" }}
 }}
 
-if ($PSCmdlet.ShouldProcess($DataDir, "Lock ACLs to $Principal and SYSTEM only")) {{
-    icacls.exe $DataDir /inheritance:r /grant:r "${{Principal}}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" | Out-Null
+if ($PSCmdlet.ShouldProcess($DataDir, "Lock ACLs to $Principal, SYSTEM, and Administrators only")) {{
+    icacls.exe $DataDir /inheritance:r /grant:r "${{Principal}}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) {{ throw "icacls.exe failed with exit $LASTEXITCODE" }}
 }}
 
@@ -136,15 +136,6 @@ if (-not $WhatIfPreference -and -not $winPrincipal.IsInRole([Security.Principal.
     throw "Elevated Administrator PowerShell is required to uninstall $ServiceName."
 }}
 
-if ($PSCmdlet.ShouldProcess($ServiceName, "Stop and delete Windows service")) {{
-    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($null -ne $existing) {{
-        if ($existing.Status -ne 'Stopped') {{ Stop-Service -Name $ServiceName -Force }}
-        sc.exe delete $ServiceName | Out-Null
-        if ($LASTEXITCODE -ne 0) {{ throw "sc.exe delete failed with exit $LASTEXITCODE" }}
-    }}
-}}
-
 if ($PurgeData -and (Test-Path -LiteralPath $DataDir)) {{
     $targetItem = Get-Item -LiteralPath $DataDir -Force
     if (-not $targetItem.PSIsContainer) {{
@@ -162,10 +153,23 @@ if ($PurgeData -and (Test-Path -LiteralPath $DataDir)) {{
     if (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{
         throw "Refusing -PurgeData: marker '$markerFile' is a symlink or reparse point."
     }}
-    $markerText = (Get-Content -LiteralPath $markerFile -Raw).Trim()
-    if ($markerText -ne 'bulkhead-managed-data-dir') {{
-        throw "Refusing -PurgeData: marker '$markerFile' does not contain expected Bulkhead ownership token."
+    $markerText = [IO.File]::ReadAllText($markerFile)
+    if (-not [string]::Equals($markerText, 'bulkhead-managed-data-dir', [StringComparison]::Ordinal)) {{
+        throw "Refusing -PurgeData: marker '$markerFile' does not contain exact Bulkhead ownership token."
     }}
+}}
+
+if ($PSCmdlet.ShouldProcess($ServiceName, "Stop and delete Windows service")) {{
+    $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {{
+        if ($existing.Status -ne 'Stopped') {{ Stop-Service -Name $ServiceName -Force }}
+        sc.exe delete $ServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0) {{ throw "sc.exe delete failed with exit $LASTEXITCODE" }}
+    }}
+}}
+
+if ($PurgeData -and (Test-Path -LiteralPath $DataDir)) {{
+    $resolved = (Get-Item -LiteralPath $DataDir -Force).FullName.TrimEnd('\')
     if ($PSCmdlet.ShouldProcess($resolved, "Delete verified Bulkhead vault data directory")) {{
         Remove-Item -LiteralPath $resolved -Recurse -Force
     }}
@@ -261,9 +265,13 @@ mod tests {
         assert!(uninstall.contains("WindowsBuiltInRole]::Administrator"));
         assert!(uninstall.contains("sc.exe delete $ServiceName"));
         assert!(uninstall.contains("[switch]$PurgeData"));
+        assert!(install.contains("*S-1-5-32-544:(OI)(CI)F"));
+        assert!(install.contains("[StringComparison]::Ordinal"));
         assert!(uninstall.contains("ReparsePoint"));
         assert!(uninstall.contains(".bulkhead-data-dir"));
         assert!(uninstall.contains("bulkhead-managed-data-dir"));
+        assert!(uninstall.contains("[StringComparison]::Ordinal"));
+        assert!(!uninstall.contains(".Trim()"));
         assert!(!uninstall.contains("master.key"));
         assert!(!uninstall.contains("receipts.jsonl"));
         assert!(install.contains(".bulkhead-data-dir"));

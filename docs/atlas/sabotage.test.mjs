@@ -18,8 +18,6 @@ function syncWorkspace(dest) {
   }
 }
 
-syncWorkspace(WORK_DIR);
-
 function runGateExpectFail(gateId, targetRelPath, mutate) {
   const gate = GATES.find((g) => g.id === gateId);
   assert.ok(gate, `gate ${gateId} must exist in docs/atlas/gates.json`);
@@ -58,6 +56,8 @@ function runGateExpectFail(gateId, targetRelPath, mutate) {
 }
 
 try {
+  syncWorkspace(WORK_DIR);
+
   // 1. lease.G1: sabotage receipt chain verification to always return Ok(())
   runGateExpectFail('lease.G1', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
     const f = path.join(tmp, 'crates/bulkhead-lease/src/receipt.rs');

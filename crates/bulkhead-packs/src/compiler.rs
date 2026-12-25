@@ -17,6 +17,10 @@ struct OpenApiDoc {
     paths: Option<BTreeMap<String, OpenApiPathItem>>,
     #[serde(default)]
     components: Option<OpenApiComponents>,
+    #[serde(default)]
+    definitions: Option<HashMap<String, OpenApiSchema>>,
+    #[serde(rename = "$defs", default)]
+    defs: Option<HashMap<String, OpenApiSchema>>,
 }
 
 /// Strictly deserialize `paths`: skip OpenAPI `x-*` vendor extension keys cleanly,
@@ -53,7 +57,7 @@ where
                 if key.starts_with("x-") {
                     let _ = map.next_value::<IgnoredAny>()?;
                 } else {
-                    let item = map.next_value::<PathItemObject>()?;
+                    let item = map.next_value::<MapOnly<OpenApiPathItem>>()?;
                     out.insert(key, item.0);
                 }
             }
@@ -64,37 +68,49 @@ where
     deserializer.deserialize_any(PathsVisitor)
 }
 
-/// Wrapper that strictly requires a JSON object (map) for an OpenAPI Path Item,
-/// rejecting positional JSON arrays like `"/broken": []` that serde's derived struct
-/// deserializer would otherwise accept.
-struct PathItemObject(OpenApiPathItem);
+/// Wrapper that strictly requires a JSON object (map), rejecting positional JSON arrays
+/// like `"/broken": []` or `"get": []` that serde's derived struct deserializer accepts.
+struct MapOnly<T>(T);
 
-impl<'de> Deserialize<'de> for PathItemObject {
+impl<'de, T> Deserialize<'de> for MapOnly<T>
+where
+    T: Deserialize<'de>,
+{
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct PathItemMapVisitor;
+        struct StrictMapVisitor<T>(std::marker::PhantomData<T>);
 
-        impl<'de> Visitor<'de> for PathItemMapVisitor {
-            type Value = PathItemObject;
+        impl<'de, T> Visitor<'de> for StrictMapVisitor<T>
+        where
+            T: Deserialize<'de>,
+        {
+            type Value = MapOnly<T>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an OpenAPI Path Item JSON object")
+                f.write_str("a JSON object")
             }
 
             fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
             where
                 A: MapAccess<'de>,
             {
-                let item =
-                    OpenApiPathItem::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-                Ok(PathItemObject(item))
+                let item = T::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(MapOnly(item))
             }
         }
 
-        deserializer.deserialize_map(PathItemMapVisitor)
+        deserializer.deserialize_map(StrictMapVisitor(std::marker::PhantomData))
     }
+}
+
+fn deserialize_opt_map_only<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<MapOnly<T>>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
 }
 
 #[derive(Deserialize)]
@@ -125,17 +141,17 @@ struct OpenApiParam {
 struct OpenApiPathItem {
     #[serde(default)]
     parameters: Option<Vec<OpenApiParam>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_map_only")]
     get: Option<OpenApiOperation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_map_only")]
     head: Option<OpenApiOperation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_map_only")]
     post: Option<OpenApiOperation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_map_only")]
     put: Option<OpenApiOperation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_map_only")]
     patch: Option<OpenApiOperation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_map_only")]
     delete: Option<OpenApiOperation>,
 }
 
@@ -292,11 +308,15 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
         .as_ref()
         .ok_or(PackError::InvalidOpenApi("missing paths object"))?;
     let empty_schemas: HashMap<String, OpenApiSchema> = HashMap::new();
-    let schemas = doc
-        .components
-        .as_ref()
-        .map(|c| &c.schemas)
-        .unwrap_or(&empty_schemas);
+    let schema_roots = SchemaRoots {
+        components: doc
+            .components
+            .as_ref()
+            .map(|c| &c.schemas)
+            .unwrap_or(&empty_schemas),
+        definitions: doc.definitions.as_ref().unwrap_or(&empty_schemas),
+        defs: doc.defs.as_ref().unwrap_or(&empty_schemas),
+    };
 
     let mut operations = Vec::with_capacity(paths_obj.len() * 2);
     let mut seen_ids: HashSet<String> = HashSet::with_capacity(paths_obj.len() * 2);
@@ -367,7 +387,7 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
             };
 
             let mut response_projection =
-                extract_projection(schemas, op_obj, &mut ref_projection_cache);
+                extract_projection(&schema_roots, op_obj, &mut ref_projection_cache);
             if response_projection.is_empty() && !denied_by_default {
                 // Fail-closed: if no safe schema fields can be derived, deny by default rather than exposing raw response.
                 response_projection.push("id".to_owned());
@@ -430,8 +450,15 @@ fn is_sensitive_field(name: &str) -> bool {
     sensitive_field_dfa().is_match(name.as_bytes())
 }
 
+#[derive(Copy, Clone)]
+struct SchemaRoots<'a> {
+    components: &'a HashMap<String, OpenApiSchema>,
+    definitions: &'a HashMap<String, OpenApiSchema>,
+    defs: &'a HashMap<String, OpenApiSchema>,
+}
+
 fn extract_projection<'a>(
-    schemas: &'a HashMap<String, OpenApiSchema>,
+    roots: &SchemaRoots<'a>,
     op_obj: &'a OpenApiOperation,
     ref_cache: &mut HashMap<&'a str, Vec<String>>,
 ) -> Vec<String> {
@@ -448,12 +475,12 @@ fn extract_projection<'a>(
     };
 
     if let Some(ref_str) = schema.ref_str.as_deref() {
-        if resolve_schema_pointer(schemas, ref_str).is_some() {
+        if resolve_schema_pointer(roots, ref_str).is_some() {
             if let Some(cached) = ref_cache.get(ref_str) {
                 return cached.clone();
             }
             let mut paths = BTreeSet::new();
-            collect_schema_paths(schemas, schema, "", 0, &mut paths);
+            collect_schema_paths(roots, schema, "", 0, &mut paths);
             let collected: Vec<String> = paths.into_iter().collect();
             ref_cache.insert(ref_str, collected.clone());
             return collected;
@@ -461,20 +488,29 @@ fn extract_projection<'a>(
     }
 
     let mut paths = BTreeSet::new();
-    collect_schema_paths(schemas, schema, "", 0, &mut paths);
+    collect_schema_paths(roots, schema, "", 0, &mut paths);
     paths.into_iter().collect()
 }
 
-/// Resolve local JSON Pointer references under `#/components/schemas/<Name>` (including nested
-/// `/properties/<prop>` and `/items` segments with RFC 6901 `~1`/`~0` unescaping).
+/// Resolve local JSON Pointer references under `#/components/schemas/<Name>`,
+/// `#/definitions/<Name>`, or `#/$defs/<Name>` (including nested `/properties/<prop>`,
+/// `/$defs/<def>`, `/definitions/<def>`, and `/items` segments with RFC 6901 unescaping).
 fn resolve_schema_pointer<'a>(
-    schemas: &'a HashMap<String, OpenApiSchema>,
+    roots: &SchemaRoots<'a>,
     ref_str: &str,
 ) -> Option<&'a OpenApiSchema> {
-    let rest = ref_str.strip_prefix("#/components/schemas/")?;
+    let (base_map, rest) = if let Some(rest) = ref_str.strip_prefix("#/components/schemas/") {
+        (roots.components, rest)
+    } else if let Some(rest) = ref_str.strip_prefix("#/definitions/") {
+        (roots.definitions, rest)
+    } else if let Some(rest) = ref_str.strip_prefix("#/$defs/") {
+        (roots.defs, rest)
+    } else {
+        return None;
+    };
     let mut parts = rest.split('/');
     let root_name = unescape_json_pointer(parts.next()?);
-    let mut cur = schemas.get(root_name.as_str())?;
+    let mut cur = base_map.get(root_name.as_str())?;
     while let Some(seg) = parts.next() {
         match seg {
             "properties" => {
@@ -502,11 +538,11 @@ fn unescape_json_pointer(seg: &str) -> String {
 }
 
 fn resolve_schema<'a>(
-    schemas: &'a HashMap<String, OpenApiSchema>,
+    roots: &SchemaRoots<'a>,
     schema: &'a OpenApiSchema,
 ) -> &'a OpenApiSchema {
     if let Some(ref_str) = schema.ref_str.as_deref() {
-        if let Some(target) = resolve_schema_pointer(schemas, ref_str) {
+        if let Some(target) = resolve_schema_pointer(roots, ref_str) {
             return target;
         }
     }
@@ -514,7 +550,7 @@ fn resolve_schema<'a>(
 }
 
 fn collect_schema_paths(
-    schemas: &HashMap<String, OpenApiSchema>,
+    roots: &SchemaRoots<'_>,
     schema: &OpenApiSchema,
     prefix: &str,
     depth: usize,
@@ -523,7 +559,7 @@ fn collect_schema_paths(
     if depth > 3 {
         return;
     }
-    let resolved = resolve_schema(schemas, schema);
+    let resolved = resolve_schema(roots, schema);
     let schema_type = resolved.schema_type.as_ref().and_then(SchemaType::primary);
 
     if schema_type == Some("array") {
@@ -533,7 +569,7 @@ fn collect_schema_paths(
             } else {
                 format!("{prefix}[]")
             };
-            collect_schema_paths(schemas, items, &next_prefix, depth + 1, out);
+            collect_schema_paths(roots, items, &next_prefix, depth + 1, out);
         }
         return;
     }
@@ -548,15 +584,15 @@ fn collect_schema_paths(
             } else {
                 format!("{prefix}.{prop_name}")
             };
-            let prop_resolved = resolve_schema(schemas, prop_schema);
+            let prop_resolved = resolve_schema(roots, prop_schema);
             let prop_type = prop_resolved.schema_type.as_ref().and_then(SchemaType::primary);
             if prop_type == Some("object") && prop_resolved.properties.is_some() {
-                collect_schema_paths(schemas, prop_resolved, &full, depth + 1, out);
+                collect_schema_paths(roots, prop_resolved, &full, depth + 1, out);
             } else if prop_type == Some("array") {
                 if let Some(items) = prop_resolved.items.as_deref() {
-                    let item_res = resolve_schema(schemas, items);
+                    let item_res = resolve_schema(roots, items);
                     if item_res.properties.is_some() {
-                        collect_schema_paths(schemas, item_res, &format!("{full}[]"), depth + 1, out);
+                        collect_schema_paths(roots, item_res, &format!("{full}[]"), depth + 1, out);
                     } else {
                         out.insert(format!("{full}[]"));
                     }
@@ -848,6 +884,57 @@ mod tests {
         assert_eq!(
             defs_pack.operation("defs.get").unwrap().response_projection,
             vec!["id", "slug"]
+        );
+
+        // Array-shaped operation value (e.g. `"get": []`) must fail closed
+        let array_op_doc = json!({
+            "openapi": "3.1.0",
+            "servers": [{ "url": "https://api.arrop.example" }],
+            "paths": {
+                "/badop": { "get": [] }
+            }
+        });
+        assert!(
+            compile_openapi_json("arrop", &array_op_doc.to_string()).is_err(),
+            "array-shaped operation must fail closed"
+        );
+
+        // Root-level `#/definitions/Item` local JSON pointer resolves cleanly
+        let root_defs_doc = json!({
+            "openapi": "3.0.3",
+            "servers": [{ "url": "https://api.rootdefs.example" }],
+            "definitions": {
+                "Item": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "api_key": { "type": "string" }
+                    }
+                }
+            },
+            "paths": {
+                "/rootdefs": {
+                    "get": {
+                        "operationId": "rootdefs.get",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/definitions/Item" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let root_defs_pack = compile_openapi_json("rootdefs", &root_defs_doc.to_string())
+            .expect("root #/definitions pointer compiles");
+        assert_eq!(
+            root_defs_pack.operation("rootdefs.get").unwrap().response_projection,
+            vec!["id", "name"]
         );
     }
 }
