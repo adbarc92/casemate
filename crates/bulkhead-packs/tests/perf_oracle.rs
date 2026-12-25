@@ -213,4 +213,26 @@ fn perf_oracle_redactor_compiler_projector_10x_scale() {
     eprintln!(
         "PERF_ORACLE compile_10x800ops={compile_ms:.2}ms project_10x2000rows={project_ms:.2}ms clean_50k_strs={clean_str_ms:.2}ms stream_16MiB={stream_ms:.2}ms ({stream_mb_s:.1} MB/s)"
     );
+
+    // Enforce release-mode regression ceilings (with headroom for noisy CI/laptop contention)
+    // so catastrophic slowdowns fail the frozen oracle automatically.
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            compile_ms < 500.0,
+            "OpenAPI compile_10x800ops regressed above 500ms ceiling: {compile_ms:.2}ms"
+        );
+        assert!(
+            project_ms < 500.0,
+            "projector project_10x2000rows regressed above 500ms ceiling: {project_ms:.2}ms"
+        );
+        assert!(
+            clean_str_ms < 50.0,
+            "redactor clean_50k_strs regressed above 50ms ceiling: {clean_str_ms:.2}ms"
+        );
+        assert!(
+            stream_mb_s > 1_500.0,
+            "redactor stream_16MiB regressed below 1500 MB/s floor: {stream_mb_s:.1} MB/s"
+        );
+    }
 }

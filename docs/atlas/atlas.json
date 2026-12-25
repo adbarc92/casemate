@@ -93,6 +93,17 @@
       ]
     }
   ],
+  "unmappedOnPurpose": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "CLAUDE.md",
+    "LICENSE*",
+    "docs/**",
+    ".atlas/**",
+    ".github/**",
+    ".agents/**"
+  ],
   "checks": {
     "docs": "shadow",
     "formchange": "shadow",

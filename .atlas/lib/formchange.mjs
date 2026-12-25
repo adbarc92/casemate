@@ -20,14 +20,23 @@ export function formChange({ root, base: givenBase, head = 'HEAD' }) {
 
   const violations = [];
   for (const c of changes) {
-    if (!FORM_FILE.test(c.path)) continue;
+    const isHeadForm = FORM_FILE.test(c.path);
+    const isBaseForm = Boolean(c.oldPath && FORM_FILE.test(c.oldPath));
+    if (!isHeadForm && !isBaseForm) continue;
+    if (c.status === 'D' || (c.status === 'R' && isBaseForm && !isHeadForm)) {
+      const oldPath = c.oldPath ?? c.path;
+      const baseText = readAt(root, base, oldPath);
+      const name = baseText !== null ? parseForm(baseText, oldPath).name : oldPath;
+      violations.push(`${name}: Form removed without a decision record`);
+      continue;
+    }
     const headText = readAt(root, head, c.path);
     if (headText === null) continue;
     const form = parseForm(headText, c.path);
     let changed;
-    if (c.status === 'A') {
+    if (c.status === 'A' || (c.status === 'R' && !isBaseForm)) {
       changed = true;
-    } else if (c.status === 'M' || (c.status === 'R' && FORM_FILE.test(c.oldPath))) {
+    } else if (c.status === 'M' || (c.status === 'R' && isBaseForm)) {
       const baseText = readAt(root, base, c.oldPath ?? c.path);
       const was = baseText === null ? null : parseForm(baseText, c.oldPath ?? c.path);
       changed = was === null || normative(was).some((t, i) => t !== normative(form)[i]);

@@ -68,7 +68,15 @@ export function buildMap({ root, ref = null, config, forms = [], overlay = {} })
   };
   const resolveBare = (file, spec) => {
     const py = file.endsWith('.py');
-    return mods.find((m) => m.packages.some((p) => spec === p || spec.startsWith(p + '/') || (py && spec.startsWith(p + '.')))) ?? null;
+    const rs = file.endsWith('.rs');
+    return mods.find((m) => m.packages.some((p) => {
+      if (spec === p || spec.startsWith(p + '/') || (py && spec.startsWith(p + '.'))) return true;
+      if (rs) {
+        const normP = p.replace(/-/g, '_');
+        return spec === normP || spec.startsWith(normP + '::');
+      }
+      return false;
+    })) ?? null;
   };
 
   for (const m of mods) {

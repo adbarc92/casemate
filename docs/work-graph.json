@@ -31,7 +31,7 @@
       "id": "B-v2-1-hardening",
       "title": "Bulkhead v2.1: hardened offline Windows service scaffold, 10x perf-audit on guard/packs, Atlas v2 shadow Forms + sabotage fixtures, SECURITY.md, verify-bulkhead skill",
       "kind": "task",
-      "status": "doing",
+      "status": "done",
       "exec_class": "autonomous",
       "source": "docs/ARCHITECTURE-V2.md",
       "deps": [],

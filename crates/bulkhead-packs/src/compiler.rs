@@ -1,7 +1,9 @@
 use crate::{AuthPlacement, CapabilityPack, PackError, PackOperation, PackRiskClass, PackTrustTier};
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -11,17 +13,55 @@ struct OpenApiDoc {
     info: Option<OpenApiInfo>,
     #[serde(default)]
     servers: Option<Vec<OpenApiServer>>,
-    #[serde(default)]
-    paths: Option<BTreeMap<String, OpenApiPathEntry>>,
+    #[serde(default, deserialize_with = "deserialize_paths")]
+    paths: Option<BTreeMap<String, OpenApiPathItem>>,
     #[serde(default)]
     components: Option<OpenApiComponents>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OpenApiPathEntry {
-    Item(Box<OpenApiPathItem>),
-    Extension(serde::de::IgnoredAny),
+/// Strictly deserialize `paths`: skip OpenAPI `x-*` vendor extension keys cleanly,
+/// while failing closed if any ordinary path item is malformed or unsupported.
+fn deserialize_paths<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, OpenApiPathItem>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PathsVisitor;
+
+    impl<'de> Visitor<'de> for PathsVisitor {
+        type Value = Option<BTreeMap<String, OpenApiPathItem>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an OpenAPI paths object or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if key.starts_with("x-") {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                } else {
+                    let item = map.next_value::<OpenApiPathItem>()?;
+                    out.insert(key, item);
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+
+    deserializer.deserialize_any(PathsVisitor)
 }
 
 #[derive(Deserialize)]
@@ -229,13 +269,7 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
     let mint = mint_dfa();
     let external = external_dfa();
 
-    for (raw_path, entry) in paths_obj {
-        if raw_path.starts_with("x-") {
-            continue;
-        }
-        let OpenApiPathEntry::Item(item_obj) = entry else {
-            continue;
-        };
+    for (raw_path, item_obj) in paths_obj {
         let path_template = if base_path.is_empty() || base_path == "/" {
             raw_path.clone()
         } else {
@@ -379,10 +413,7 @@ fn extract_projection<'a>(
     };
 
     if let Some(ref_str) = schema.ref_str.as_deref() {
-        let is_resolvable = ref_str
-            .strip_prefix("#/components/schemas/")
-            .is_some_and(|name| schemas.contains_key(name));
-        if is_resolvable {
+        if resolve_schema_pointer(schemas, ref_str).is_some() {
             if let Some(cached) = ref_cache.get(ref_str) {
                 return cached.clone();
             }
@@ -399,15 +430,45 @@ fn extract_projection<'a>(
     paths.into_iter().collect()
 }
 
+/// Resolve local JSON Pointer references under `#/components/schemas/<Name>` (including nested
+/// `/properties/<prop>` and `/items` segments with RFC 6901 `~1`/`~0` unescaping).
+fn resolve_schema_pointer<'a>(
+    schemas: &'a HashMap<String, OpenApiSchema>,
+    ref_str: &str,
+) -> Option<&'a OpenApiSchema> {
+    let rest = ref_str.strip_prefix("#/components/schemas/")?;
+    let mut parts = rest.split('/');
+    let root_name = unescape_json_pointer(parts.next()?);
+    let mut cur = schemas.get(root_name.as_str())?;
+    while let Some(seg) = parts.next() {
+        match seg {
+            "properties" => {
+                let prop_name = unescape_json_pointer(parts.next()?);
+                cur = cur.properties.as_ref()?.get(prop_name.as_str())?;
+            }
+            "items" => {
+                cur = cur.items.as_deref()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn unescape_json_pointer(seg: &str) -> String {
+    if !seg.contains('~') {
+        return seg.to_owned();
+    }
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
 fn resolve_schema<'a>(
     schemas: &'a HashMap<String, OpenApiSchema>,
     schema: &'a OpenApiSchema,
 ) -> &'a OpenApiSchema {
     if let Some(ref_str) = schema.ref_str.as_deref() {
-        if let Some(name) = ref_str.strip_prefix("#/components/schemas/") {
-            if let Some(target) = schemas.get(name) {
-                return target;
-            }
+        if let Some(target) = resolve_schema_pointer(schemas, ref_str) {
+            return target;
         }
     }
     schema
@@ -617,5 +678,79 @@ mod tests {
             compile_openapi_json("big", &oversized),
             Err(PackError::InvalidOpenApi(_))
         ));
+    }
+
+    #[test]
+    fn resolves_nested_json_pointer_refs_and_rejects_malformed_ordinary_paths() {
+        let nested_ref_doc = json!({
+            "openapi": "3.0.3",
+            "servers": [{ "url": "https://api.nested.example" }],
+            "components": {
+                "schemas": {
+                    "Envelope": {
+                        "type": "object",
+                        "properties": {
+                            "item": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "title": { "type": "string" },
+                                    "secret_key": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "/nested": {
+                    "get": {
+                        "operationId": "nested.get",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Envelope/properties/item" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let pack = compile_openapi_json("nested", &nested_ref_doc.to_string())
+            .expect("nested local JSON pointer ref compiles");
+        assert_eq!(
+            pack.operation("nested.get").unwrap().response_projection,
+            vec!["id", "title"]
+        );
+
+        // Malformed ordinary path (e.g. unsupported OpenAPI 3.1 boolean schema) must fail closed
+        // instead of silently vanishing through an untagged extension fallback.
+        let bad_path_doc = json!({
+            "openapi": "3.1.0",
+            "servers": [{ "url": "https://api.badpath.example" }],
+            "paths": {
+                "/broken": {
+                    "get": {
+                        "operationId": "broken.get",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(
+            compile_openapi_json("badpath", &bad_path_doc.to_string()).is_err(),
+            "malformed ordinary path item must fail closed"
+        );
     }
 }

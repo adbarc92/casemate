@@ -9,50 +9,56 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const GATES = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/atlas/gates.json'), 'utf8')).gates;
-const TARGET_DIR = path.join(ROOT, 'target');
+const TARGET_DIR = path.join(ROOT, 'target', 'atlas-sabotage');
+const WORK_DIR = path.join(os.tmpdir(), 'bulkhead-atlas-sabotage');
 
-function copyWorkspace(dest) {
+function syncWorkspace(dest) {
+  fs.mkdirSync(dest, { recursive: true });
   for (const name of ['Cargo.toml', 'Cargo.lock', 'crates']) {
-    fs.cpSync(path.join(ROOT, name), path.join(dest, name), { recursive: true });
+    fs.cpSync(path.join(ROOT, name), path.join(dest, name), { recursive: true, force: true });
   }
 }
 
-function runGateExpectFail(gateId, mutate) {
+function runGateExpectFail(gateId, targetRelPath, mutate) {
   const gate = GATES.find((g) => g.id === gateId);
   assert.ok(gate, `gate ${gateId} must exist in docs/atlas/gates.json`);
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `atlas-sabotage-${gateId}-`));
+  syncWorkspace(WORK_DIR);
+  const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR };
+  const targetFile = path.join(WORK_DIR, targetRelPath);
+  const original = fs.readFileSync(targetFile, 'utf8');
   try {
-    copyWorkspace(tmp);
-    mutate(tmp);
+    // 1. Verify pristine gate compiles and passes before mutation.
+    execSync(gate.check, { cwd: WORK_DIR, env, stdio: 'pipe', timeout: 600_000 });
+    // 2. Apply deliberate invariant violation and prove it still compiles and fails an invariant test.
+    mutate(WORK_DIR);
     let failed = false;
     try {
-      execSync(gate.check, {
-        cwd: tmp,
-        env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR },
-        stdio: 'pipe',
-        timeout: 300_000,
-      });
+      execSync(gate.check, { cwd: WORK_DIR, env, stdio: 'pipe', timeout: 600_000 });
     } catch (err) {
       assert.notEqual(err.code, 'ETIMEDOUT', `sabotage fixture for ${gateId} timed out instead of failing cleanly`);
       assert.equal(err.signal, null, `sabotage fixture for ${gateId} was killed by signal ${err.signal}`);
+      const stdout = String(err.stdout || '');
       const stderr = String(err.stderr || '');
       assert.ok(
         !/linker .* not found/i.test(stderr),
         `sabotage fixture for ${gateId} failed due to missing linker instead of gate test failure:\n${stderr}`,
       );
+      assert.match(
+        `${stdout}\n${stderr}`,
+        /test result: FAILED\./,
+        `sabotage fixture for ${gateId} must compile cleanly and fail an invariant test:\n${stdout}\n${stderr}`,
+      );
       failed = typeof err.status === 'number' && err.status !== 0;
     }
     assert.equal(failed, true, `sabotage fixture for ${gateId} must cause "${gate.check}" to exit non-zero`);
-    console.log(`PASS sabotage ${gateId}: gate caught deliberate violation`);
+    console.log(`PASS sabotage ${gateId}: pristine passed, gate caught deliberate violation`);
   } finally {
-    try {
-      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
-    } catch { /* best-effort cleanup if Windows Defender holds a transient handle */ }
+    fs.writeFileSync(targetFile, original, 'utf8');
   }
 }
 
 // 1. lease.G1: sabotage receipt chain verification to always return Ok(())
-runGateExpectFail('lease.G1', (tmp) => {
+runGateExpectFail('lease.G1', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
   const f = path.join(tmp, 'crates/bulkhead-lease/src/receipt.rs');
   const src = fs.readFileSync(f, 'utf8');
   const next = src.replace(
@@ -64,7 +70,7 @@ runGateExpectFail('lease.G1', (tmp) => {
 });
 
 // 2. packs.G1: sabotage capability-URL detector is_sensitive() to return false
-runGateExpectFail('packs.G1', (tmp) => {
+runGateExpectFail('packs.G1', 'crates/bulkhead-packs/src/projector.rs', (tmp) => {
   const f = path.join(tmp, 'crates/bulkhead-packs/src/projector.rs');
   const src = fs.readFileSync(f, 'utf8');
   const next = src.replace(
@@ -75,16 +81,20 @@ runGateExpectFail('packs.G1', (tmp) => {
   fs.writeFileSync(f, next, 'utf8');
 });
 
-// 3. guard.G1: sabotage SSRF IP blocker is_ip_blocked() to return false
-runGateExpectFail('guard.G1', (tmp) => {
+// 3. guard.G1: sabotage SSRF IP blocker is_ip_blocked() to return false (while still compiling cleanly)
+runGateExpectFail('guard.G1', 'crates/bulkhead-guard/src/egress.rs', (tmp) => {
   const f = path.join(tmp, 'crates/bulkhead-guard/src/egress.rs');
   const src = fs.readFileSync(f, 'utf8');
   const next = src.replace(
     'pub fn is_ip_blocked(ip: IpAddr) -> bool {',
-    'pub fn is_ip_blocked(_ip: IpAddr) -> bool { if true { return false; }',
+    'pub fn is_ip_blocked(ip: IpAddr) -> bool { let _ = ip; if true { return false; }',
   );
   assert.notEqual(next, src, 'expected is_ip_blocked pattern in egress.rs');
   fs.writeFileSync(f, next, 'utf8');
 });
+
+try {
+  fs.rmSync(WORK_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+} catch { /* best-effort cleanup on Windows transient handles */ }
 
 console.log('ALL bulkhead Atlas v2 sabotage fixtures passed (3/3 gates caught violations).');

@@ -18,7 +18,7 @@ impl WindowsServiceScaffold {
         let bin_path = bin_path.into();
         let data_dir = data_dir.into();
         validate_windows_path("bin_path", &bin_path)?;
-        validate_windows_path("data_dir", &data_dir)?;
+        validate_data_dir_path(&data_dir)?;
         let desc = WindowsServiceDescriptor::default();
         Ok(Self {
             service_name: desc.service_name.to_string(),
@@ -30,7 +30,7 @@ impl WindowsServiceScaffold {
 
     pub fn for_uninstall(data_dir: impl Into<String>) -> Result<Self> {
         let data_dir = data_dir.into();
-        validate_windows_path("data_dir", &data_dir)?;
+        validate_data_dir_path(&data_dir)?;
         let desc = WindowsServiceDescriptor::default();
         Ok(Self {
             service_name: desc.service_name.to_string(),
@@ -66,6 +66,7 @@ if (-not $WhatIfPreference -and -not $winPrincipal.IsInRole([Security.Principal.
 if ($PSCmdlet.ShouldProcess($DataDir, "Create locked-down data/keys directories")) {{
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     New-Item -ItemType Directory -Force -Path $KeysDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $DataDir '.bulkhead-data-dir') -Value 'bulkhead-managed-data-dir' -Encoding Ascii -NoNewline
 }}
 
 $BinCommand = "`"$BinPath`" serve --db `"$DbPath`" --keys-dir `"$KeysDir`""
@@ -128,8 +129,24 @@ if ($PSCmdlet.ShouldProcess($ServiceName, "Stop and delete Windows service")) {{
 }}
 
 if ($PurgeData -and (Test-Path -LiteralPath $DataDir)) {{
-    if ($PSCmdlet.ShouldProcess($DataDir, "Delete Bulkhead vault data directory")) {{
-        Remove-Item -LiteralPath $DataDir -Recurse -Force
+    $targetItem = Get-Item -LiteralPath $DataDir -Force
+    if (-not $targetItem.PSIsContainer) {{
+        throw "Refusing -PurgeData: '$DataDir' is not a directory."
+    }}
+    if (($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{
+        throw "Refusing -PurgeData: '$DataDir' is a symlink or junction (reparse point)."
+    }}
+    $resolved = $targetItem.FullName.TrimEnd('\')
+    $markers = @('.bulkhead-data-dir', 'bulkhead.db', 'master.key', 'bulkhead.toml', 'receipts.jsonl')
+    $hasMarker = $false
+    foreach ($m in $markers) {{
+        if (Test-Path -LiteralPath (Join-Path $resolved $m)) {{ $hasMarker = $true; break }}
+    }}
+    if (-not $hasMarker) {{
+        throw "Refusing -PurgeData: '$resolved' lacks a Bulkhead ownership marker (.bulkhead-data-dir, bulkhead.db, master.key, bulkhead.toml, or receipts.jsonl)."
+    }}
+    if ($PSCmdlet.ShouldProcess($resolved, "Delete verified Bulkhead vault data directory")) {{
+        Remove-Item -LiteralPath $resolved -Recurse -Force
     }}
 }}
 "#,
@@ -173,6 +190,30 @@ fn validate_windows_path(label: &str, raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Additional guard for `data_dir`: rejects top-level Windows system roots (e.g. `C:\ProgramData`,
+/// `C:\Windows`, `C:\Users`, `C:\Program Files`) so `-PurgeData` can never target a shared root.
+fn validate_data_dir_path(raw: &str) -> Result<()> {
+    validate_windows_path("data_dir", raw)?;
+    let segments: Vec<&str> = raw[3..].split('\\').collect();
+    if segments.len() < 2 {
+        bail!("data_dir must be a dedicated subdirectory (at least two segments under drive root, e.g. C:\\ProgramData\\Bulkhead)");
+    }
+    let lower = raw.to_ascii_lowercase();
+    for forbidden in [
+        "\\windows",
+        "\\windows\\system32",
+        "\\programdata",
+        "\\users",
+        "\\program files",
+        "\\program files (x86)",
+    ] {
+        if lower[2..] == *forbidden {
+            bail!("data_dir must not target protected Windows system directory");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +240,27 @@ mod tests {
         assert!(uninstall.contains("WindowsBuiltInRole]::Administrator"));
         assert!(uninstall.contains("sc.exe delete $ServiceName"));
         assert!(uninstall.contains("[switch]$PurgeData"));
+        assert!(uninstall.contains("ReparsePoint"));
+        assert!(uninstall.contains(".bulkhead-data-dir"));
+        assert!(install.contains(".bulkhead-data-dir"));
+
+        for unsafe_dir in [
+            r"C:\ProgramData",
+            r"C:\Windows",
+            r"C:\Users",
+            r"C:\Program Files",
+            r"C:\Windows\System32",
+        ] {
+            assert!(
+                WindowsServiceScaffold::for_uninstall(unsafe_dir).is_err(),
+                "expected rejection for unsafe data_dir={unsafe_dir:?}"
+            );
+            assert!(
+                WindowsServiceScaffold::new(r"C:\Program Files\Bulkhead\bulkhead.exe", unsafe_dir)
+                    .is_err(),
+                "expected rejection for unsafe data_dir={unsafe_dir:?}"
+            );
+        }
     }
 
     #[test]

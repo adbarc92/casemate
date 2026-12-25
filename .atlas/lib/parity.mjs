@@ -55,8 +55,18 @@ export function parity({ root, config, gates, forms, outcomes = null, workflowsT
     const own = gates.filter((g) => g.form === f.name);
     for (const row of f.gates) {
       const g = registry.get(row.id);
-      if (!g) failures.push(`form ${f.name}: gate ${row.id} is not in gates.json`);
-      else if (row.mode.toLowerCase() !== g.mode) failures.push(`form ${f.name}: gate ${row.id} has mode ${row.mode || '(none)'} but gates.json says ${g.mode}`);
+      if (!g) {
+        failures.push(`form ${f.name}: gate ${row.id} is not in gates.json`);
+      } else {
+        if (g.form !== f.name) failures.push(`form ${f.name}: gate ${row.id} belongs to form ${g.form} in gates.json`);
+        if (row.mode.toLowerCase() !== g.mode) failures.push(`form ${f.name}: gate ${row.id} has mode ${row.mode || '(none)'} but gates.json says ${g.mode}`);
+        const rowGuards = (Array.isArray(row.guards) ? row.guards : String(row.guards || '').split(/[,\s]+/))
+          .map((s) => String(s).trim()).filter(Boolean).sort();
+        const regGuards = [...(g.guards || [])].sort();
+        if (rowGuards.join(',') !== regGuards.join(',')) {
+          failures.push(`form ${f.name}: gate ${row.id} guards [${rowGuards.join(', ')}] in Form table but gates.json says [${regGuards.join(', ')}]`);
+        }
+      }
     }
     for (const g of own) if (!f.gates.some((row) => row.id === g.id)) failures.push(`gate ${g.id}: form ${f.name} does not list it in its Gates table`);
     for (const inv of f.invariants) {
