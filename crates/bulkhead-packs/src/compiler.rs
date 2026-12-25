@@ -53,8 +53,8 @@ where
                 if key.starts_with("x-") {
                     let _ = map.next_value::<IgnoredAny>()?;
                 } else {
-                    let item = map.next_value::<OpenApiPathItem>()?;
-                    out.insert(key, item);
+                    let item = map.next_value::<PathItemObject>()?;
+                    out.insert(key, item.0);
                 }
             }
             Ok(Some(out))
@@ -62,6 +62,39 @@ where
     }
 
     deserializer.deserialize_any(PathsVisitor)
+}
+
+/// Wrapper that strictly requires a JSON object (map) for an OpenAPI Path Item,
+/// rejecting positional JSON arrays like `"/broken": []` that serde's derived struct
+/// deserializer would otherwise accept.
+struct PathItemObject(OpenApiPathItem);
+
+impl<'de> Deserialize<'de> for PathItemObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PathItemMapVisitor;
+
+        impl<'de> Visitor<'de> for PathItemMapVisitor {
+            type Value = PathItemObject;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an OpenAPI Path Item JSON object")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let item =
+                    OpenApiPathItem::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(PathItemObject(item))
+            }
+        }
+
+        deserializer.deserialize_map(PathItemMapVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,6 +187,8 @@ struct OpenApiSchema {
     items: Option<Box<OpenApiSchema>>,
     #[serde(default)]
     properties: Option<HashMap<String, OpenApiSchema>>,
+    #[serde(rename = "$defs", alias = "definitions", default)]
+    defs: Option<HashMap<String, OpenApiSchema>>,
 }
 
 const MINT_KEYWORDS: &[&str] = &[
@@ -445,6 +480,10 @@ fn resolve_schema_pointer<'a>(
             "properties" => {
                 let prop_name = unescape_json_pointer(parts.next()?);
                 cur = cur.properties.as_ref()?.get(prop_name.as_str())?;
+            }
+            "$defs" | "definitions" => {
+                let def_name = unescape_json_pointer(parts.next()?);
+                cur = cur.defs.as_ref()?.get(def_name.as_str())?;
             }
             "items" => {
                 cur = cur.items.as_deref()?;
@@ -751,6 +790,64 @@ mod tests {
         assert!(
             compile_openapi_json("badpath", &bad_path_doc.to_string()).is_err(),
             "malformed ordinary path item must fail closed"
+        );
+
+        // Array-shaped path items (e.g. `"/broken": []`) alongside a valid path must fail closed
+        let array_path_doc = json!({
+            "openapi": "3.1.0",
+            "servers": [{ "url": "https://api.arrpath.example" }],
+            "paths": {
+                "/good": { "get": { "operationId": "arr.good", "responses": { "200": {} } } },
+                "/broken": []
+            }
+        });
+        assert!(
+            compile_openapi_json("arrpath", &array_path_doc.to_string()).is_err(),
+            "array-shaped ordinary path item must fail closed"
+        );
+
+        // OpenAPI 3.1 `$defs` local JSON pointer under components/schemas resolves cleanly
+        let defs_ref_doc = json!({
+            "openapi": "3.1.0",
+            "servers": [{ "url": "https://api.defs.example" }],
+            "components": {
+                "schemas": {
+                    "Envelope": {
+                        "$defs": {
+                            "Item": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "slug": { "type": "string" },
+                                    "password_hash": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "/defs": {
+                    "get": {
+                        "operationId": "defs.get",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Envelope/$defs/Item" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let defs_pack = compile_openapi_json("defs", &defs_ref_doc.to_string())
+            .expect("$defs local JSON pointer compiles");
+        assert_eq!(
+            defs_pack.operation("defs.get").unwrap().response_projection,
+            vec!["id", "slug"]
         );
     }
 }

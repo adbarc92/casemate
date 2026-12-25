@@ -10,19 +10,19 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const GATES = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/atlas/gates.json'), 'utf8')).gates;
 const TARGET_DIR = path.join(ROOT, 'target', 'atlas-sabotage');
-const WORK_DIR = path.join(os.tmpdir(), 'bulkhead-atlas-sabotage');
+const WORK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bulkhead-atlas-sabotage-'));
 
 function syncWorkspace(dest) {
-  fs.mkdirSync(dest, { recursive: true });
   for (const name of ['Cargo.toml', 'Cargo.lock', 'crates']) {
     fs.cpSync(path.join(ROOT, name), path.join(dest, name), { recursive: true, force: true });
   }
 }
 
+syncWorkspace(WORK_DIR);
+
 function runGateExpectFail(gateId, targetRelPath, mutate) {
   const gate = GATES.find((g) => g.id === gateId);
   assert.ok(gate, `gate ${gateId} must exist in docs/atlas/gates.json`);
-  syncWorkspace(WORK_DIR);
   const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR };
   const targetFile = path.join(WORK_DIR, targetRelPath);
   const original = fs.readFileSync(targetFile, 'utf8');
@@ -57,44 +57,46 @@ function runGateExpectFail(gateId, targetRelPath, mutate) {
   }
 }
 
-// 1. lease.G1: sabotage receipt chain verification to always return Ok(())
-runGateExpectFail('lease.G1', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
-  const f = path.join(tmp, 'crates/bulkhead-lease/src/receipt.rs');
-  const src = fs.readFileSync(f, 'utf8');
-  const next = src.replace(
-    'pub fn verify_receipt_chain(',
-    'pub fn verify_receipt_chain_orig(',
-  ) + '\npub fn verify_receipt_chain(_r: &[ActionReceipt], _k: &VerifyingKey, _c: Option<&ReceiptCheckpoint>) -> Result<(), LeaseError> { Ok(()) }\n';
-  assert.notEqual(next, src);
-  fs.writeFileSync(f, next, 'utf8');
-});
-
-// 2. packs.G1: sabotage capability-URL detector is_sensitive() to return false
-runGateExpectFail('packs.G1', 'crates/bulkhead-packs/src/projector.rs', (tmp) => {
-  const f = path.join(tmp, 'crates/bulkhead-packs/src/projector.rs');
-  const src = fs.readFileSync(f, 'utf8');
-  const next = src.replace(
-    /pub\(crate\) fn is_sensitive\(text: &str\) -> bool \{\r?\n\s*sensitive_automaton\(\)\.is_match\(text\.as_bytes\(\)\)\r?\n\}/,
-    'pub(crate) fn is_sensitive(_text: &str) -> bool {\n    false\n}',
-  );
-  assert.notEqual(next, src, 'expected is_sensitive pattern in projector.rs');
-  fs.writeFileSync(f, next, 'utf8');
-});
-
-// 3. guard.G1: sabotage SSRF IP blocker is_ip_blocked() to return false (while still compiling cleanly)
-runGateExpectFail('guard.G1', 'crates/bulkhead-guard/src/egress.rs', (tmp) => {
-  const f = path.join(tmp, 'crates/bulkhead-guard/src/egress.rs');
-  const src = fs.readFileSync(f, 'utf8');
-  const next = src.replace(
-    'pub fn is_ip_blocked(ip: IpAddr) -> bool {',
-    'pub fn is_ip_blocked(ip: IpAddr) -> bool { let _ = ip; if true { return false; }',
-  );
-  assert.notEqual(next, src, 'expected is_ip_blocked pattern in egress.rs');
-  fs.writeFileSync(f, next, 'utf8');
-});
-
 try {
-  fs.rmSync(WORK_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
-} catch { /* best-effort cleanup on Windows transient handles */ }
+  // 1. lease.G1: sabotage receipt chain verification to always return Ok(())
+  runGateExpectFail('lease.G1', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/bulkhead-lease/src/receipt.rs');
+    const src = fs.readFileSync(f, 'utf8');
+    const next = src.replace(
+      'pub fn verify_receipt_chain(',
+      'pub fn verify_receipt_chain_orig(',
+    ) + '\npub fn verify_receipt_chain(_r: &[ActionReceipt], _k: &VerifyingKey, _c: Option<&ReceiptCheckpoint>) -> Result<(), LeaseError> { Ok(()) }\n';
+    assert.notEqual(next, src);
+    fs.writeFileSync(f, next, 'utf8');
+  });
+
+  // 2. packs.G1: sabotage capability-URL detector is_sensitive() to return false
+  runGateExpectFail('packs.G1', 'crates/bulkhead-packs/src/projector.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/bulkhead-packs/src/projector.rs');
+    const src = fs.readFileSync(f, 'utf8');
+    const next = src.replace(
+      /pub\(crate\) fn is_sensitive\(text: &str\) -> bool \{\r?\n\s*sensitive_automaton\(\)\.is_match\(text\.as_bytes\(\)\)\r?\n\}/,
+      'pub(crate) fn is_sensitive(_text: &str) -> bool {\n    false\n}',
+    );
+    assert.notEqual(next, src, 'expected is_sensitive pattern in projector.rs');
+    fs.writeFileSync(f, next, 'utf8');
+  });
+
+  // 3. guard.G1: sabotage SSRF IP blocker is_ip_blocked() to return false (while still compiling cleanly)
+  runGateExpectFail('guard.G1', 'crates/bulkhead-guard/src/egress.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/bulkhead-guard/src/egress.rs');
+    const src = fs.readFileSync(f, 'utf8');
+    const next = src.replace(
+      'pub fn is_ip_blocked(ip: IpAddr) -> bool {',
+      'pub fn is_ip_blocked(ip: IpAddr) -> bool { let _ = ip; if true { return false; }',
+    );
+    assert.notEqual(next, src, 'expected is_ip_blocked pattern in egress.rs');
+    fs.writeFileSync(f, next, 'utf8');
+  });
+} finally {
+  try {
+    fs.rmSync(WORK_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
+  } catch { /* best-effort cleanup on Windows transient handles */ }
+}
 
 console.log('ALL bulkhead Atlas v2 sabotage fixtures passed (3/3 gates caught violations).');

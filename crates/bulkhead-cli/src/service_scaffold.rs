@@ -64,9 +64,26 @@ if (-not $WhatIfPreference -and -not $winPrincipal.IsInRole([Security.Principal.
 }}
 
 if ($PSCmdlet.ShouldProcess($DataDir, "Create locked-down data/keys directories")) {{
+    $MarkerPath = Join-Path $DataDir '.bulkhead-data-dir'
+    if (Test-Path -LiteralPath $DataDir) {{
+        $existingDir = Get-Item -LiteralPath $DataDir -Force
+        if (-not $existingDir.PSIsContainer -or (($existingDir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {{
+            throw "Refusing install: '$DataDir' must be a real directory (not a file or reparse point)."
+        }}
+        $hasValidMarker = $false
+        if (Test-Path -LiteralPath $MarkerPath -PathType Leaf) {{
+            $mItem = Get-Item -LiteralPath $MarkerPath -Force
+            if ((($mItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and ((Get-Content -LiteralPath $MarkerPath -Raw).Trim() -eq 'bulkhead-managed-data-dir')) {{
+                $hasValidMarker = $true
+            }}
+        }}
+        if (-not $hasValidMarker -and (@(Get-ChildItem -LiteralPath $DataDir -Force).Count -gt 0)) {{
+            throw "Refusing to adopt non-empty unmanaged directory '$DataDir'; choose an empty or existing Bulkhead data directory."
+        }}
+    }}
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     New-Item -ItemType Directory -Force -Path $KeysDir | Out-Null
-    Set-Content -LiteralPath (Join-Path $DataDir '.bulkhead-data-dir') -Value 'bulkhead-managed-data-dir' -Encoding Ascii -NoNewline
+    Set-Content -LiteralPath $MarkerPath -Value 'bulkhead-managed-data-dir' -Encoding Ascii -NoNewline
 }}
 
 $BinCommand = "`"$BinPath`" serve --db `"$DbPath`" --keys-dir `"$KeysDir`""
@@ -137,13 +154,17 @@ if ($PurgeData -and (Test-Path -LiteralPath $DataDir)) {{
         throw "Refusing -PurgeData: '$DataDir' is a symlink or junction (reparse point)."
     }}
     $resolved = $targetItem.FullName.TrimEnd('\')
-    $markers = @('.bulkhead-data-dir', 'bulkhead.db', 'master.key', 'bulkhead.toml', 'receipts.jsonl')
-    $hasMarker = $false
-    foreach ($m in $markers) {{
-        if (Test-Path -LiteralPath (Join-Path $resolved $m)) {{ $hasMarker = $true; break }}
+    $markerFile = Join-Path $resolved '.bulkhead-data-dir'
+    if (-not (Test-Path -LiteralPath $markerFile -PathType Leaf)) {{
+        throw "Refusing -PurgeData: '$resolved' lacks required Bulkhead ownership marker file '.bulkhead-data-dir'."
     }}
-    if (-not $hasMarker) {{
-        throw "Refusing -PurgeData: '$resolved' lacks a Bulkhead ownership marker (.bulkhead-data-dir, bulkhead.db, master.key, bulkhead.toml, or receipts.jsonl)."
+    $markerItem = Get-Item -LiteralPath $markerFile -Force
+    if (($markerItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{
+        throw "Refusing -PurgeData: marker '$markerFile' is a symlink or reparse point."
+    }}
+    $markerText = (Get-Content -LiteralPath $markerFile -Raw).Trim()
+    if ($markerText -ne 'bulkhead-managed-data-dir') {{
+        throw "Refusing -PurgeData: marker '$markerFile' does not contain expected Bulkhead ownership token."
     }}
     if ($PSCmdlet.ShouldProcess($resolved, "Delete verified Bulkhead vault data directory")) {{
         Remove-Item -LiteralPath $resolved -Recurse -Force
@@ -242,7 +263,11 @@ mod tests {
         assert!(uninstall.contains("[switch]$PurgeData"));
         assert!(uninstall.contains("ReparsePoint"));
         assert!(uninstall.contains(".bulkhead-data-dir"));
+        assert!(uninstall.contains("bulkhead-managed-data-dir"));
+        assert!(!uninstall.contains("master.key"));
+        assert!(!uninstall.contains("receipts.jsonl"));
         assert!(install.contains(".bulkhead-data-dir"));
+        assert!(install.contains("Refusing to adopt non-empty unmanaged directory"));
 
         for unsafe_dir in [
             r"C:\ProgramData",
