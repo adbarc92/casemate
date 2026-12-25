@@ -110,7 +110,7 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    Option::<MapOnly<T>>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+    MapOnly::<T>::deserialize(deserializer).map(|v| Some(v.0))
 }
 
 #[derive(Deserialize)]
@@ -274,7 +274,7 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
     if pack_id.trim().is_empty() {
         return Err(PackError::InvalidPack("pack_id must not be empty"));
     }
-    let doc: OpenApiDoc = serde_json::from_str(openapi_json)?;
+    let doc: OpenApiDoc = serde_json::from_str::<MapOnly<OpenApiDoc>>(openapi_json)?.0;
 
     let version = doc
         .info
