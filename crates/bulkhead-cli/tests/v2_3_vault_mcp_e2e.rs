@@ -609,7 +609,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
         "mcp serve MUST reject permissive daemon keyfile ACL"
     );
 
-    // 11. `key generate` MUST refuse identical or case-colliding --out and --pub-out paths (even with --force).
+    // 11. `key generate` MUST refuse identical, ASCII, or Unicode case-colliding --out and --pub-out paths.
     let collide = root.join("keys/collide.ed25519");
     let collide_upper = root.join("keys/COLLIDE.ED25519");
     let bad_gen = bin_clean(root)
@@ -629,6 +629,26 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
         "key generate MUST reject case-colliding --out and --pub-out"
     );
     assert!(!collide.exists(), "colliding key generate must not create output");
+
+    let uni_a = root.join("keys/É.key");
+    let uni_b = root.join("keys/é.key");
+    let bad_uni = bin_clean(root)
+        .args([
+            "key",
+            "generate",
+            "--out",
+            uni_a.to_str().unwrap(),
+            "--pub-out",
+            uni_b.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_uni.status.success(),
+        "key generate MUST reject Unicode case-colliding --out and --pub-out"
+    );
+    assert!(!uni_a.exists() && !uni_b.exists());
 
     // 11b. Partial publication failure (e.g. read-only --pub-out) MUST preserve existing private key.
     let preserve_priv = root.join("keys/preserve.ed25519");
@@ -693,6 +713,40 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
             fs::read(&preserve_priv).unwrap(),
             orig_priv_bytes,
             "failed read-only pub-out publication must preserve original private key"
+        );
+
+        // And when private publication fails after public publication (read-only --out),
+        // the previously existing public key must be atomically restored intact.
+        let orig_pub_bytes = fs::read(&preserve_pub).unwrap();
+        let mut ro_priv = fs::metadata(&preserve_priv).unwrap().permissions();
+        ro_priv.set_readonly(true);
+        fs::set_permissions(&preserve_priv, ro_priv).unwrap();
+        let priv_fail = bin_clean(root)
+            .args([
+                "key",
+                "generate",
+                "--out",
+                preserve_priv.to_str().unwrap(),
+                "--pub-out",
+                preserve_pub.to_str().unwrap(),
+                "--force",
+            ])
+            .output()
+            .unwrap();
+        let mut rw_priv = fs::metadata(&preserve_priv).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_priv.set_readonly(false);
+        let _ = fs::set_permissions(&preserve_priv, rw_priv);
+        assert!(!priv_fail.status.success());
+        assert_eq!(
+            fs::read(&preserve_priv).unwrap(),
+            orig_priv_bytes,
+            "failed private publication must preserve original private key"
+        );
+        assert_eq!(
+            fs::read(&preserve_pub).unwrap(),
+            orig_pub_bytes,
+            "failed private publication must atomically restore original public key"
         );
     }
 

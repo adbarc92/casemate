@@ -492,6 +492,11 @@ fn random_base64() -> SecretString {
 fn same_destination(a: &Path, b: &Path) -> Result<bool> {
     let abs_a = std::path::absolute(a)?;
     let abs_b = std::path::absolute(b)?;
+    // If both paths already resolve on disk, canonicalize checks exact OS identity
+    // (handling case-insensitive NTFS/APFS, Unicode normalization, short names, and symlinks).
+    if abs_a.exists() && abs_b.exists() && fs::canonicalize(&abs_a)? == fs::canonicalize(&abs_b)? {
+        return Ok(true);
+    }
     let split = |p: &Path| -> Result<(std::path::PathBuf, String)> {
         let parent = p
             .parent()
@@ -510,9 +515,9 @@ fn same_destination(a: &Path, b: &Path) -> Result<bool> {
     };
     let (dir_a, name_a) = split(&abs_a)?;
     let (dir_b, name_b) = split(&abs_b)?;
-    // Always treat case-folding collisions in the same directory as identical so
-    // case-insensitive volumes (Windows NTFS, macOS APFS, SMB/FAT) can never clobber a key.
-    Ok(dir_a == dir_b && name_a.eq_ignore_ascii_case(&name_b))
+    // Full Unicode lowercase folding catches non-ASCII case collisions (e.g. É.key vs é.key)
+    // across case-insensitive volumes even before either file exists.
+    Ok(dir_a == dir_b && name_a.to_lowercase() == name_b.to_lowercase())
 }
 
 pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> Result<()> {
@@ -536,12 +541,14 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
             );
         }
     }
+    let out_existed_before = fs::symlink_metadata(out).is_ok();
     let key = SigningKey::generate(&mut OsRng);
     let secret_b64 = SecretString::new(STANDARD.encode(key.as_bytes()));
     let pubkey_b64 = STANDARD.encode(key.verifying_key().as_bytes());
     let key_id = key_id_for_verifying_key(&key.verifying_key());
 
-    // Stage both private and public key files before replacing either destination.
+    // Stage both private and public key files (plus an atomic rollback backup of any existing
+    // public key) before replacing either destination.
     let staged = stage(out, force)?;
     let staged_pub = match pub_out {
         Some(pub_path) => {
@@ -553,25 +560,56 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
                 .with_context(|| format!("cannot stage public key in {}", pub_dir.display()))?;
             tmp.write_all(pubkey_b64.as_bytes())?;
             tmp.as_file().sync_all()?;
-            Some((pub_path, tmp))
+            let backup = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
+                let old_bytes =
+                    fs::read(pub_path).with_context(|| format!("cannot read {}", pub_path.display()))?;
+                let mut bak = NamedTempFile::new_in(pub_dir).with_context(|| {
+                    format!("cannot stage public key rollback backup in {}", pub_dir.display())
+                })?;
+                bak.write_all(&old_bytes)?;
+                bak.as_file().sync_all()?;
+                Some(bak)
+            } else {
+                None
+            };
+            Some((pub_path, tmp, backup))
         }
         None => None,
     };
 
+    let restore_pub = |pub_path: &Path, backup: Option<NamedTempFile>| -> Result<()> {
+        match backup {
+            Some(bak) => {
+                bak.persist(pub_path)
+                    .with_context(|| format!("cannot restore {}", pub_path.display()))?;
+                Ok(())
+            }
+            None => fs::remove_file(pub_path)
+                .with_context(|| format!("cannot remove newly published {}", pub_path.display())),
+        }
+    };
+
     // Publish the public key first so a public-key write failure never destroys an existing
-    // private key; if private publication subsequently fails, roll back the public key.
-    let prev_pub = if let Some((pub_path, tmp)) = staged_pub {
-        let backup = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
-            Some(fs::read(pub_path).with_context(|| format!("cannot read {}", pub_path.display()))?)
-        } else {
-            None
-        };
+    // private key; if private publication subsequently fails, atomically restore the public key.
+    let prev_pub = if let Some((pub_path, tmp, backup)) = staged_pub {
         if force {
             tmp.persist(pub_path)
         } else {
             tmp.persist_noclobber(pub_path)
         }
         .with_context(|| format!("cannot publish {}", pub_path.display()))?;
+        // Final filesystem-level equivalence guard (catches exotic Unicode NFC/NFD aliases).
+        if !out_existed_before && fs::symlink_metadata(out).is_ok() {
+            let rb = restore_pub(pub_path, backup);
+            let mut err = anyhow!(
+                "refusing to write private and public key to equivalent path: {}",
+                out.display()
+            );
+            if let Err(rb_err) = rb {
+                err = err.context(format!("public key rollback also failed: {rb_err:#}"));
+            }
+            return Err(err);
+        }
         Some((pub_path, backup))
     } else {
         None
@@ -579,13 +617,8 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
 
     if let Err(err) = publish(staged, out, secret_b64.as_bytes(), force) {
         if let Some((pub_path, backup)) = prev_pub {
-            match backup {
-                Some(old_bytes) => {
-                    let _ = fs::write(pub_path, old_bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(pub_path);
-                }
+            if let Err(rb_err) = restore_pub(pub_path, backup) {
+                return Err(err.context(format!("public key rollback also failed: {rb_err:#}")));
             }
         }
         return Err(err);
