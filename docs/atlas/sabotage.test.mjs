@@ -80,7 +80,7 @@ try {
     const f = path.join(tmp, 'crates/casemate-packs/src/projector.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
-      /pub\(crate\) fn is_sensitive\(text: &str\) -> bool \{\r?\n\s*sensitive_automaton\(\)\.is_match\(text\.as_bytes\(\)\)\r?\n\}/,
+      /pub\(crate\) fn is_sensitive\(text: &str\) -> bool \{\r?\n[^\r\n]+\r?\n\}/,
       'pub(crate) fn is_sensitive(_text: &str) -> bool {\n    false\n}',
     );
     assert.notEqual(next, src, 'expected is_sensitive pattern in projector.rs');

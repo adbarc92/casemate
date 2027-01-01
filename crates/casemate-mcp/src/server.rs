@@ -66,8 +66,45 @@ fn invalid_params() -> McpError {
 /// Maximum JSON-RPC line size accepted over stdio (1 MiB) to prevent OOM DoS.
 pub const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 
-impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
-    pub fn serve_stdio<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<(), McpError> {
+/// Drain bytes up to and including the next `\n` (or EOF) using O(1) memory,
+/// propagating underlying I/O errors instead of silently resuming mid-frame.
+fn drain_until_newline<R: BufRead>(reader: &mut R) -> Result<(), McpError> {
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E, A> {
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        writer: W,
+    ) -> Result<(), McpError> {
+        self.serve_stdio_with_receipt_hook(reader, writer, |_, _| Ok(()))
+    }
+
+    /// Serve JSON-RPC 2.0 over stdio, invoking `on_receipt` synchronously for every newly
+    /// appended receipt BEFORE writing the corresponding JSON-RPC response line to `writer`.
+    pub fn serve_stdio_with_receipt_hook<R, W, F>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+        mut on_receipt: F,
+    ) -> Result<(), McpError>
+    where
+        R: BufRead,
+        W: Write,
+        F: FnMut(&casemate_lease::ActionReceipt, &ReceiptJournal) -> Result<(), McpError>,
+    {
         let mut buf = Vec::new();
         loop {
             buf.clear();
@@ -77,12 +114,12 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
                 break;
             }
             if buf.len() > MAX_JSONRPC_LINE_BYTES {
-                // Drain remainder of oversized line so framing stays synchronized.
+                // Drain remainder of oversized line in O(1) memory so framing stays synchronized.
                 if !buf.ends_with(b"\n") {
-                    let mut sink = Vec::new();
-                    let _ = reader.read_until(b'\n', &mut sink);
+                    drain_until_newline(&mut reader)?;
                 }
-                let err = rpc_error(&Value::Null, -32600, "Request exceeds 1 MiB limit").to_string();
+                let err =
+                    rpc_error(&Value::Null, -32600, "Request exceeds 1 MiB limit").to_string();
                 writeln!(writer, "{err}")?;
                 writer.flush()?;
                 continue;
@@ -97,8 +134,13 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(reply) = self.handle_jsonrpc_line(trimmed, Utc::now()) {
-                writeln!(writer,"{reply}")?;
+            let prev_len = self.journal.receipts().len();
+            let reply = self.handle_jsonrpc_line(trimmed, Utc::now());
+            for idx in prev_len..self.journal.receipts().len() {
+                on_receipt(&self.journal.receipts()[idx], &self.journal)?;
+            }
+            if let Some(reply) = reply {
+                writeln!(writer, "{reply}")?;
                 writer.flush()?;
             }
         }
@@ -107,18 +149,16 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
 
     pub fn handle_jsonrpc_line(&mut self, line: &str, now: DateTime<Utc>) -> Option<String> {
         let Ok(request) = parse_json_no_duplicates(line) else {
-            return Some(rpc_error(&Value::Null,-32700,"Parse error").to_string());
+            return Some(rpc_error(&Value::Null, -32700, "Parse error").to_string());
         };
         let id = &request["id"];
         let method = request["method"].as_str();
-        if request["jsonrpc"] != "2.0" || method.is_none() ||
-            !(id.is_null() || id.is_string() || id.is_number()) {
-            return Some(rpc_error(&Value::Null,-32600,"Invalid Request").to_string());
+        let valid_id = id.is_null() || id.is_string() || id.is_i64() || id.is_u64();
+        if request["jsonrpc"] != "2.0" || method.is_none() || !valid_id {
+            return Some(rpc_error(&Value::Null, -32600, "Invalid Request").to_string());
         }
-        // Never execute an unacknowledged tool invocation.
-        if request.get("id").is_none() || method == Some("notifications/initialized") {
-            return None;
-        }
+        // True JSON-RPC notifications omit `id`. Never execute an unacknowledged tool invocation.
+        request.get("id")?;
         let result = match method {
             Some("initialize") => Ok(json!({
                 "protocolVersion":"2024-11-05",
@@ -201,7 +241,7 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
             Err(McpError::InvalidRequest(_)) => return deny("invalid_params"),
             Err(_) => return deny("resource_or_prefix_denied"),
         };
-        let spend_cents = match crate::http_executor::validate_and_extract_spend(op, &args) {
+        let spend_cents = match crate::http_executor::validate_request_inputs(op, &args) {
             Ok(s) => s,
             Err(McpError::InvalidRequest(_)) => return deny("invalid_body"),
             Err(_) => return deny("body_policy_denied"),
@@ -309,8 +349,8 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
         if let Some(gate) = &self.kill_switch {
             gate.check_operation(op, now)?;
         }
-        let args = tool_args(op,resource,arguments)?;
-        let spend_cents = crate::http_executor::validate_and_extract_spend(op, &args)?;
+        let args = tool_args(op, resource, arguments)?;
+        let spend_cents = crate::http_executor::validate_request_inputs(op, &args)?;
         let (lease_id, max_calls, max_calls_per_window, max_spend_cents) = {
             let spec = self.evaluator.effective().spec();
             let rule = spec

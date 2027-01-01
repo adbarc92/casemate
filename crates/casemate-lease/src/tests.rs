@@ -310,3 +310,35 @@ fn window_quota_and_spend_cap_attenuate_monotonically_and_reject_widening() {
     });
     assert!(SignedLease::issue_root(bad_w, &key(1), &key(2).verifying_key()).is_err());
 }
+
+#[test]
+fn rejects_weak_keys_blank_resources_and_exact_expiry_stepup() {
+    let mut blank = spec();
+    blank.rules[0].resources = vec!["   ".into()];
+    assert!(SignedLease::issue_root(blank, &key(1), &key(2).verifying_key()).is_err());
+
+    let mut dup = spec();
+    dup.rules[0].resources = vec!["A".into(), "A".into()];
+    assert!(SignedLease::issue_root(dup, &key(1), &key(2).verifying_key()).is_err());
+
+    // Weak (identity) Ed25519 verifying key must be rejected in issue_root and verify.
+    let mut id_bytes = [0u8; 32];
+    id_bytes[0] = 1;
+    let weak = ed25519_dalek::VerifyingKey::from_bytes(&id_bytes).unwrap();
+    assert!(SignedLease::issue_root(spec(), &key(1), &weak).is_err());
+    let valid = issue(spec());
+    assert!(valid.verify(&weak, now()).is_err());
+
+    // Step-up exact expiry boundary (`now == expires_at`) must be Expired, and near-MAX_UTC must not panic.
+    let digest = render_approval_digest(&spec());
+    let approval = SignedStepUpApproval::sign(&digest.sha256_hex, &key(1), 60, now()).unwrap();
+    assert!(matches!(
+        approval.verify(&key(1).verifying_key(), &digest, now() + Duration::seconds(60)),
+        Err(LeaseError::Expired)
+    ));
+    let near_max = DateTime::<Utc>::MAX_UTC - Duration::seconds(10);
+    let max_app = SignedStepUpApproval::sign(&digest.sha256_hex, &key(1), 5, near_max).unwrap();
+    max_app
+        .verify(&key(1).verifying_key(), &digest, near_max)
+        .expect("verification near MAX_UTC must not panic on skew addition");
+}

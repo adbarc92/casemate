@@ -2,7 +2,7 @@ use crate::{keys, print_json};
 use anyhow::{anyhow, ensure, Context, Result};
 use casemate_core::{
     canonical_sha256_hex, parse_json_no_duplicates, validate_slug, Action, ApprovalPayload,
-    SecretName, SyncManifest, TargetRef, APPROVAL_DOMAIN_V1,
+    SecretName, SyncManifest, TargetRef, APPROVAL_DOMAIN_V1, MAX_APPROVAL_TTL_SECS,
 };
 use casemate_crypto::{key_id_for_verifying_key, sign_approval};
 use casemate_server::MAX_SYNC_TARGETS;
@@ -74,7 +74,16 @@ pub fn approve(
         .flat_map(|s| s.auth_secrets.values().chain(s.secrets.values()))
         .cloned()
         .collect();
+    ensure!(
+        (1..=MAX_APPROVAL_TTL_SECS).contains(&ttl_secs),
+        "approval ttl_secs must be in 1..={MAX_APPROVAL_TTL_SECS}"
+    );
+    let ttl = TimeDelta::try_seconds(ttl_secs)
+        .ok_or_else(|| anyhow!("approval ttl_secs out of range"))?;
     let now = Utc::now();
+    let expires_at = now
+        .checked_add_signed(ttl)
+        .ok_or_else(|| anyhow!("approval expiration timestamp overflow"))?;
     let payload = ApprovalPayload {
         domain: APPROVAL_DOMAIN_V1.into(),
         jti: Uuid::now_v7().to_string(),
@@ -86,7 +95,7 @@ pub fn approve(
         vault: manifest.vault,
         max_spend_cents,
         issued_at: now.to_rfc3339(),
-        expires_at: (now + TimeDelta::seconds(ttl_secs)).to_rfc3339(),
+        expires_at: expires_at.to_rfc3339(),
         approver_key_id: key_id_for_verifying_key(&key.verifying_key()),
     };
     let seal = sign_approval(&key, payload)?;

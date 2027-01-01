@@ -57,11 +57,14 @@ impl SignedStepUpApproval {
         {
             return Err(LeaseError::InvalidLease("invalid step-up approval parameters"));
         }
+        let expires_at = now
+            .checked_add_signed(Duration::seconds(ttl_secs))
+            .ok_or(LeaseError::InvalidLease("step-up approval timestamp overflow"))?;
         let payload = StepUpApprovalPayload {
             jti: Uuid::new_v4().to_string(),
             digest_sha256,
             issued_at: now,
-            expires_at: now + Duration::seconds(ttl_secs),
+            expires_at,
         };
         let signature_b64 = encoding::sign(owner_key, &Self::signing_bytes(&payload));
         Ok(Self {
@@ -94,10 +97,12 @@ impl SignedStepUpApproval {
         if ttl <= Duration::zero() || ttl > Duration::seconds(MAX_STEP_UP_TTL_SECS) {
             return Err(LeaseError::InvalidLease("invalid step-up ttl"));
         }
-        if self.payload.issued_at > now + Duration::seconds(MAX_STEP_UP_CLOCK_SKEW_SECS) {
+        if self.payload.issued_at.signed_duration_since(now)
+            > Duration::seconds(MAX_STEP_UP_CLOCK_SKEW_SECS)
+        {
             return Err(LeaseError::NotYetValid);
         }
-        if now > self.payload.expires_at {
+        if now >= self.payload.expires_at {
             return Err(LeaseError::Expired);
         }
         encoding::verify(

@@ -74,12 +74,14 @@ fn destination(req: &CapabilityRequest, cfg: &HttpCapabilityConfig) -> Result<Ur
         .map_err(|_| invalid())?;
     url.set_path(path.as_str());
     if let Some(q) = req.query.as_deref() {
-        for pair in q.split('&') {
-            let key = pair.split('=').next().unwrap_or("");
-            if key.eq_ignore_ascii_case("_method") {
-                return Err(CasemateError::Forbidden(
-                    "query method override parameter is forbidden".into(),
-                ));
+        let trimmed_q = q.strip_prefix('?').unwrap_or(q);
+        for segment in trimmed_q.split(';') {
+            for (k, _) in url::form_urlencoded::parse(segment.as_bytes()) {
+                if k.eq_ignore_ascii_case("_method") {
+                    return Err(CasemateError::Forbidden(
+                        "query method override parameter is forbidden".into(),
+                    ));
+                }
             }
         }
     }

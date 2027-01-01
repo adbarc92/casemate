@@ -108,7 +108,11 @@ if ($PSCmdlet.ShouldProcess($DataDir, "Lock ACLs to $Principal, SYSTEM, and Admi
     if ($LASTEXITCODE -ne 0) {{ throw "icacls.exe failed with exit $LASTEXITCODE" }}
 }}
 
-Write-Host "Configured $Principal (service '$ServiceName') with locked-down data directory $DataDir"
+if ($WhatIfPreference) {{
+    Write-Host "WhatIf preview complete for $Principal (service '$ServiceName'); no changes were applied."
+}} else {{
+    Write-Host "Configured $Principal (service '$ServiceName') with locked-down data directory $DataDir"
+}}
 "#,
             svc = self.service_name,
             principal = self.principal,
@@ -375,7 +379,7 @@ if [[ -e "${{DATA_DIR}}" ]]; then
     exit 1
   fi
   if [[ -n "$(ls -A "${{DATA_DIR}}")" ]]; then
-    if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "casemate-managed-data-dir" ]]; then
+    if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" ]] || ! cmp -s "${{MARKER_PATH}}" <(printf '%s' 'casemate-managed-data-dir'); then
       echo "Refusing to adopt non-empty unmanaged directory '${{DATA_DIR}}'." >&2
       exit 1
     fi
@@ -385,13 +389,14 @@ fi
 if ! id -u "${{SERVICE_USER}}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${{SERVICE_USER}}"
 fi
+SERVICE_GROUP="$(id -gn "${{SERVICE_USER}}")"
 
-install -d -m 0700 -o "${{SERVICE_USER}}" -g "${{SERVICE_USER}}" "${{DATA_DIR}}" "${{KEYS_DIR}}"
+install -d -m 0700 -o "${{SERVICE_USER}}" -g "${{SERVICE_GROUP}}" "${{DATA_DIR}}" "${{KEYS_DIR}}"
 printf '%s' 'casemate-managed-data-dir' > "${{MARKER_PATH}}"
-chown "${{SERVICE_USER}}:${{SERVICE_USER}}" "${{MARKER_PATH}}"
+chown "${{SERVICE_USER}}:${{SERVICE_GROUP}}" "${{MARKER_PATH}}"
 chmod 0600 "${{MARKER_PATH}}"
 
-cat > "${{UNIT_PATH}}" <<'EOF'
+cat > "${{UNIT_PATH}}" <<EOF
 [Unit]
 Description=Casemate Agent Custody Broker
 After=network-online.target
@@ -400,7 +405,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User={user}
-Group={user}
+Group=${{SERVICE_GROUP}}
 ExecStart={bin_path} serve --db {data_dir}/casemate.db --keys-dir {data_dir}/keys
 Restart=on-failure
 RestartSec=3
@@ -457,13 +462,19 @@ if [[ "${{PURGE_DATA}}" -eq 1 && -e "${{DATA_DIR}}" ]]; then
     echo "Refusing --purge-data: '${{DATA_DIR}}' is not a real directory." >&2
     exit 1
   fi
-  if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "casemate-managed-data-dir" ]]; then
+  if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" ]] || ! cmp -s "${{MARKER_PATH}}" <(printf '%s' 'casemate-managed-data-dir'); then
     echo "Refusing --purge-data: missing exact Casemate ownership marker '${{MARKER_PATH}}'." >&2
     exit 1
   fi
 fi
 
-systemctl disable --now "${{SERVICE_NAME}}.service" 2>/dev/null || true
+if [[ -f "${{UNIT_PATH}}" ]] || systemctl is-active --quiet "${{SERVICE_NAME}}.service" 2>/dev/null; then
+  systemctl disable --now "${{SERVICE_NAME}}.service"
+fi
+if systemctl is-active --quiet "${{SERVICE_NAME}}.service" 2>/dev/null; then
+  echo "Refusing to continue uninstall: '${{SERVICE_NAME}}.service' is still active." >&2
+  exit 1
+fi
 rm -f "${{UNIT_PATH}}"
 systemctl daemon-reload
 
@@ -542,7 +553,7 @@ if [[ -e "${{DATA_DIR}}" ]]; then
     exit 1
   fi
   if [[ -n "$(ls -A "${{DATA_DIR}}")" ]]; then
-    if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "casemate-managed-data-dir" ]]; then
+    if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" ]] || ! cmp -s "${{MARKER_PATH}}" <(printf '%s' 'casemate-managed-data-dir'); then
       echo "Refusing to adopt non-empty unmanaged directory '${{DATA_DIR}}'." >&2
       exit 1
     fi
@@ -625,13 +636,19 @@ if [[ "${{PURGE_DATA}}" -eq 1 && -e "${{DATA_DIR}}" ]]; then
     echo "Refusing --purge-data: '${{DATA_DIR}}' is not a real directory." >&2
     exit 1
   fi
-  if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "casemate-managed-data-dir" ]]; then
+  if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" ]] || ! cmp -s "${{MARKER_PATH}}" <(printf '%s' 'casemate-managed-data-dir'); then
     echo "Refusing --purge-data: missing exact Casemate ownership marker '${{MARKER_PATH}}'." >&2
     exit 1
   fi
 fi
 
-launchctl bootout system "${{PLIST_PATH}}" 2>/dev/null || true
+if launchctl print "system/${{LABEL}}" >/dev/null 2>&1; then
+  launchctl bootout system "${{PLIST_PATH}}"
+fi
+if launchctl print "system/${{LABEL}}" >/dev/null 2>&1; then
+  echo "Refusing to continue uninstall: launchd job '${{LABEL}}' is still loaded." >&2
+  exit 1
+fi
 rm -f "${{PLIST_PATH}}"
 
 if [[ "${{PURGE_DATA}}" -eq 1 && -d "${{DATA_DIR}}" ]]; then

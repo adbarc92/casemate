@@ -26,16 +26,24 @@ const BLOCKED_V4: &[([u8; 4], u32)] = &[
 
 /// IPv6 ranges blocked outright.
 const BLOCKED_V6: &[(u128, u32)] = &[
-    (0, 128),                           // ::/128 unspecified
-    (1, 128),                           // ::1/128 loopback
-    (0, 96),                            // ::/96 deprecated IPv4-compatible
-    (0xffff_u128 << 32, 96),            // ::ffff:0:0/96 IPv4-mapped
-    (0xffff_u128 << 48, 96),            // ::ffff:0:0:0/96 IPv4-translated
-    (0xfc00_u128 << 112, 7),            // fc00::/7 unique local
-    (0xfe80_u128 << 112, 10),           // fe80::/10 link local
-    (0xfec0_u128 << 112, 10),           // fec0::/10 deprecated site local
-    (0xff00_u128 << 112, 8),            // ff00::/8 multicast
-    (0x2001_0db8_u128 << 96, 32),       // 2001:db8::/32 documentation
+    (0, 128),                             // ::/128 unspecified
+    (1, 128),                             // ::1/128 loopback
+    (0, 96),                              // ::/96 deprecated IPv4-compatible
+    (0xffff_u128 << 32, 96),              // ::ffff:0:0/96 IPv4-mapped
+    (0xffff_u128 << 48, 96),              // ::ffff:0:0:0/96 IPv4-translated
+    (0x0064_ff9b_0001_u128 << 80, 48),    // 64:ff9b:1::/48 RFC 8215 local-use translation
+    (0x0100_u128 << 112, 64),             // 100::/64 RFC 6666 discard-only
+    (0x2001_0000_u128 << 96, 32),         // 2001::/32 RFC 4380 Teredo
+    (0x2001_0002_u128 << 96, 48),         // 2001:2::/48 RFC 5180 benchmarking
+    (0x2001_0010_u128 << 96, 28),         // 2001:10::/28 RFC 4843 ORCHID
+    (0x2001_0020_u128 << 96, 28),         // 2001:20::/28 RFC 7343 ORCHIDv2
+    (0x2001_0db8_u128 << 96, 32),         // 2001:db8::/32 documentation
+    (0x3fff_u128 << 112, 20),             // 3fff::/20 RFC 9637 documentation
+    (0x5f00_u128 << 112, 16),             // 5f00::/16 RFC 9602 SRv6
+    (0xfc00_u128 << 112, 7),              // fc00::/7 unique local
+    (0xfe80_u128 << 112, 10),             // fe80::/10 link local
+    (0xfec0_u128 << 112, 10),             // fec0::/10 deprecated site local
+    (0xff00_u128 << 112, 8),              // ff00::/8 multicast
 ];
 
 /// 64:ff9b::/96 NAT64 well-known prefix; embedded IPv4 in the low 32 bits.
@@ -305,6 +313,14 @@ mod tests {
             "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
             "2002:7f00:1::1", // 6to4 127.0.0.1
             "2002:c0a8:101::1", // 6to4 192.168.1.1
+            "64:ff9b:1::1", // RFC 8215 local-use NAT64
+            "100::1",       // RFC 6666 discard-only
+            "2001::1",      // RFC 4380 Teredo
+            "2001:2::1",    // RFC 5180 benchmarking
+            "2001:10::1",   // RFC 4843 ORCHID
+            "2001:20::1",   // RFC 7343 ORCHIDv2
+            "3fff::1",      // RFC 9637 documentation
+            "5f00::1",      // RFC 9602 SRv6
         ] {
             assert!(is_ip_blocked(ip(s)), "{s} should be blocked");
         }

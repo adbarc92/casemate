@@ -19,35 +19,100 @@ const ALWAYS_BLOCKED_SHELLS: &[&str] = &[
     "dash.exe",
     "fish",
     "fish.exe",
+    "ksh",
+    "ksh.exe",
+    "csh",
+    "csh.exe",
+    "tcsh",
+    "tcsh.exe",
+    "ash",
+    "ash.exe",
+    "busybox",
+    "busybox.exe",
+    "wsl",
+    "wsl.exe",
     "cmd",
     "cmd.exe",
+    "cmd.com",
     "pwsh",
     "pwsh.exe",
+    "pwsh.com",
     "powershell",
     "powershell.exe",
+    "wscript",
+    "wscript.exe",
+    "cscript",
+    "cscript.exe",
+    "mshta",
+    "mshta.exe",
 ];
 
-const EVAL_INTERPRETERS: &[&str] = &[
-    "node",
-    "node.exe",
-    "python",
-    "python.exe",
-    "python3",
-    "python3.exe",
-    "perl",
-    "perl.exe",
-    "ruby",
-    "ruby.exe",
-];
+#[derive(Clone, Copy)]
+enum InterpreterKind {
+    Python,
+    JsRuntime,
+    PerlOrRuby,
+}
 
-const BLOCKED_EVAL_FLAGS: &[&str] = &[
-    "-c",
-    "-e",
-    "--eval",
-    "/c",
-    "-command",
-    "-encodedcommand",
-];
+fn classify_interpreter(exe_name: &str) -> Option<InterpreterKind> {
+    let stem = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
+    if stem == "python"
+        || stem == "python3"
+        || stem == "py"
+        || stem
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(InterpreterKind::Python);
+    }
+    if matches!(stem, "node" | "nodejs" | "bun" | "deno") {
+        return Some(InterpreterKind::JsRuntime);
+    }
+    if matches!(stem, "perl" | "ruby") {
+        return Some(InterpreterKind::PerlOrRuby);
+    }
+    None
+}
+
+fn is_blocked_interpreter_arg(kind: InterpreterKind, arg: &str) -> bool {
+    match kind {
+        InterpreterKind::Python => {
+            if arg == "-c" || arg.starts_with("-c") {
+                return true;
+            }
+            // Bundled short flags like `-Ic` or `-uc` (case-sensitive: `-E` is NOT eval).
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+                return arg[1..].contains('c');
+            }
+            false
+        }
+        InterpreterKind::JsRuntime => {
+            arg == "-e"
+                || arg.starts_with("-e")
+                || arg == "--eval"
+                || arg.starts_with("--eval=")
+                || arg == "-p"
+                || arg.starts_with("-p")
+                || arg == "--print"
+                || arg.starts_with("--print=")
+                || arg == "-r"
+                || arg == "--require"
+                || arg.starts_with("--require=")
+                || arg == "--import"
+                || arg.starts_with("--import=")
+                || arg == "eval"
+        }
+        InterpreterKind::PerlOrRuby => {
+            if arg == "-e" || arg.starts_with("-e") || arg == "-E" || arg.starts_with("-E") {
+                return true;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+                return arg[1..].contains(['e', 'E']);
+            }
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedCommandSpec {
@@ -83,10 +148,12 @@ pub fn validate_pinned_command(spec: &PinnedCommandSpec) -> Result<(), McpError>
     if ALWAYS_BLOCKED_SHELLS.contains(&exe_name.as_str()) {
         return Err(McpError::InterpreterBlocked(exe_name));
     }
-    if EVAL_INTERPRETERS.contains(&exe_name.as_str()) {
+    if let Some(kind) = classify_interpreter(&exe_name) {
         for arg in &spec.args {
-            let lower = arg.to_ascii_lowercase();
-            if BLOCKED_EVAL_FLAGS.iter().any(|flag| lower == *flag) {
+            if arg == "--" {
+                break;
+            }
+            if is_blocked_interpreter_arg(kind, arg) {
                 return Err(McpError::InterpreterBlocked(format!("{exe_name} {arg}")));
             }
         }

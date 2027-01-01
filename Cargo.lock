@@ -246,7 +246,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "casemate-adapters"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-cli"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-core"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "chrono",
  "hex",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-crypto"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-guard"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-lease"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-mcp"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "base64 0.22.1",
  "casemate-core",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-packs"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aho-corasick",
  "casemate-core",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-server"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "casemate-store"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "casemate-core",
  "chrono",

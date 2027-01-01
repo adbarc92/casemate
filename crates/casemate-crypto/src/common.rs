@@ -3,7 +3,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use casemate_core::{canonical_json_bytes, CasemateError, Result};
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -14,8 +14,6 @@ use zeroize::Zeroizing;
 type HmacSha256 = Hmac<Sha256>;
 
 pub(crate) const KEY_LEN: usize = 32;
-
-const MICROS_PER_SEC: i64 = 1_000_000;
 
 /// HKDF-SHA256 (no salt) subkey derivation. Each primitive uses its own `info` label so a
 /// master key is never used directly as an AEAD key, HMAC key, or token pepper.
@@ -136,12 +134,12 @@ pub(crate) fn parse_strict_rfc3339(raw: &str) -> Option<DateTime<Utc>> {
     Some(parsed.with_timezone(&Utc))
 }
 
-/// True when `later - earlier` is strictly greater than `max_secs` (microsecond precision).
+/// True when `later - earlier` is strictly greater than `max_secs` (full nanosecond precision).
 pub(crate) fn exceeds_secs(later: DateTime<Utc>, earlier: DateTime<Utc>, max_secs: i64) -> bool {
-    later
-        .timestamp_micros()
-        .saturating_sub(earlier.timestamp_micros())
-        > max_secs.saturating_mul(MICROS_PER_SEC)
+    let Some(limit) = TimeDelta::try_seconds(max_secs) else {
+        return false;
+    };
+    later.signed_duration_since(earlier) > limit
 }
 
 /// RFC 8785 canonical JSON bytes of a serializable payload.
@@ -244,8 +242,10 @@ mod tests {
         let t0 = parse_strict_rfc3339("2026-12-22T10:00:00Z").unwrap();
         let t300 = parse_strict_rfc3339("2026-12-22T10:05:00Z").unwrap();
         let t300_001 = parse_strict_rfc3339("2026-12-22T10:05:00.001Z").unwrap();
+        let t300_1ns = parse_strict_rfc3339("2026-12-22T10:05:00.000000001Z").unwrap();
         assert!(!exceeds_secs(t300, t0, 300));
         assert!(exceeds_secs(t300_001, t0, 300));
+        assert!(exceeds_secs(t300_1ns, t0, 300));
         assert!(!exceeds_secs(t0, t300, 300));
     }
 }

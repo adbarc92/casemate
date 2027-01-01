@@ -230,6 +230,7 @@ impl HttpPackExecutor {
         }
 
         let client = builder.build().map_err(upstream_error)?;
+        let is_head = method == Method::HEAD;
         let mut request = client
             .request(method, url)
             .header(ACCEPT_ENCODING, "identity")
@@ -259,7 +260,8 @@ impl HttpPackExecutor {
             }
         }
         let mut response = request.send().await.map_err(upstream_error)?;
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
             return Err(McpError::OperationDenied(
                 "upstream returned non-success status".into(),
             ));
@@ -278,40 +280,59 @@ impl HttpPackExecutor {
             }
             bytes.extend_from_slice(&chunk);
         }
+        if bytes.is_empty() && (is_head || status == reqwest::StatusCode::NO_CONTENT) {
+            return Ok(Value::Null);
+        }
         let mut parsed =
             parse_json_no_duplicates(std::str::from_utf8(&bytes).map_err(upstream_error)?)
                 .map_err(upstream_error)?;
+        let mut secret_buf: Vec<SecretString> = Vec::new();
         if let Some(mgr) = &self.oauth2 {
-            let secrets = mgr.redaction_secrets();
-            let refs: Vec<&SecretString> = secrets.iter().collect();
-            if !refs.is_empty() {
-                let redactor = Redactor::from_secrets(&refs);
-                redact_json_strings(&mut parsed, &redactor);
-            }
+            secret_buf.extend(mgr.redaction_secrets());
+        }
+        if !self.credential.is_empty() {
+            secret_buf.push(self.credential.clone_secret());
+        }
+        if !secret_buf.is_empty() {
+            let refs: Vec<&SecretString> = secret_buf.iter().collect();
+            let redactor = Redactor::from_secrets(&refs);
+            redact_json_value(&mut parsed, &redactor)?;
         }
         Ok(parsed)
     }
 }
 
-fn redact_json_strings(val: &mut Value, redactor: &Redactor) {
+fn redact_json_value(val: &mut Value, redactor: &Redactor) -> Result<(), McpError> {
     match val {
         Value::String(s) => {
             let (redacted, count) = redactor.redact_str(s);
             if count > 0 {
                 *s = redacted;
             }
+            Ok(())
         }
         Value::Array(items) => {
             for item in items {
-                redact_json_strings(item, redactor);
+                redact_json_value(item, redactor)?;
             }
+            Ok(())
         }
         Value::Object(map) => {
-            for v in map.values_mut() {
-                redact_json_strings(v, redactor);
+            let taken = std::mem::take(map);
+            let mut next = Map::with_capacity(taken.len());
+            for (k, mut v) in taken {
+                let (clean_key, _) = redactor.redact_str(&k);
+                redact_json_value(&mut v, redactor)?;
+                if next.insert(clean_key, v).is_some() {
+                    return Err(McpError::OperationDenied(
+                        "redacted response key collision".into(),
+                    ));
+                }
             }
+            *map = next;
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -504,6 +525,14 @@ fn build_param_headers(
 const MAX_FORM_DEPTH: usize = 8;
 const MAX_FORM_PAIRS: usize = 512;
 
+fn is_safe_form_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'[' | b']' | b'=' | b'&'))
+}
+
 fn flatten_form_value(
     prefix: &str,
     value: &Value,
@@ -521,6 +550,9 @@ fn flatten_form_value(
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             for key in keys {
+                if !is_safe_form_key(key) {
+                    return Err(invalid_path());
+                }
                 let next_key = if prefix.is_empty() {
                     key.clone()
                 } else {
@@ -644,12 +676,7 @@ fn build_effective_body(op: &PackOperation, args: &Value) -> Result<Option<Value
     let effective_value = if has_structured_constraints {
         let mut map = match raw_body {
             Some(Value::Object(m)) => m.clone(),
-            None if !op.pinned_body.is_empty()
-                && op.required_body_fields.is_empty()
-                && op.spend_field.is_none() =>
-            {
-                Map::new()
-            }
+            None if !op.pinned_body.is_empty() => Map::new(),
             _ => return Err(invalid_path()),
         };
         if !op.allowed_body_fields.is_empty() {
@@ -718,14 +745,20 @@ fn validate_effective_body(op: &PackOperation, body: Option<&Value>) -> Result<u
     Ok(0)
 }
 
-/// Validates body constraints (`allowed_body_fields`, `pinned_body`, `required_body_fields`,
-/// `body_predicates`) and extracts monetary spend in cents (rounded up) if `spend_field` is set.
-pub(crate) fn validate_and_extract_spend(
+/// Validates header params, request body encoding, body constraints (`allowed_body_fields`,
+/// `pinned_body`, `required_body_fields`, `body_predicates`), and extracts monetary spend in
+/// cents (rounded up) before any durable quota or local budget is claimed.
+pub(crate) fn validate_request_inputs(
     op: &PackOperation,
     args: &Value,
 ) -> Result<u64, McpError> {
+    let _ = build_param_headers(op, args)?;
     let effective = build_effective_body(op, args)?;
-    validate_effective_body(op, effective.as_ref())
+    let spend = validate_effective_body(op, effective.as_ref())?;
+    if matches!(op.method.as_str(), "POST" | "PUT" | "PATCH") {
+        let _ = encode_prepared_body(op, effective)?;
+    }
+    Ok(spend)
 }
 
 fn prepare_request_body(
@@ -734,7 +767,13 @@ fn prepare_request_body(
 ) -> Result<Option<EncodedBody>, McpError> {
     let effective_value = build_effective_body(op, args)?;
     let _ = validate_effective_body(op, effective_value.as_ref())?;
+    encode_prepared_body(op, effective_value)
+}
 
+fn encode_prepared_body(
+    op: &PackOperation,
+    effective_value: Option<Value>,
+) -> Result<Option<EncodedBody>, McpError> {
     let Some(val) = effective_value else {
         return Ok(None);
     };

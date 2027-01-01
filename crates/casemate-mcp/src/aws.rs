@@ -58,9 +58,11 @@ impl<M: StsMinter> AwsDerivedBroker<M> {
             return Err(McpError::OperationDenied("requires DerivedDisclosed".into()));
         }
         if let AuthDecision::RequireStepUp { digest_sha256 } =
-            self.evaluator.authorize(ASSUME_ROLE,role_arn,now)? {
+            self.evaluator.check_policy(ASSUME_ROLE, role_arn, now)?
+        {
             return Err(McpError::StepUpRequired { digest_sha256 });
         }
+        let _ = self.evaluator.authorize(ASSUME_ROLE, role_arn, now)?;
         let mut output = self.minter.mint(role_arn,session_name,duration_secs)?;
         output.version = 1;
         Ok(output)
