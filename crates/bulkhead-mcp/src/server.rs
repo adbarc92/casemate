@@ -2,8 +2,8 @@ use crate::{audit, McpError};
 use bulkhead_core::{canonical_json_bytes, parse_json_no_duplicates};
 use bulkhead_guard::Redactor;
 use bulkhead_lease::{
-    ActionDecision, ApprovalDigest, ApprovalVerifier, AuthDecision, CustodyContract, LeaseEvaluator,
-    ReceiptJournal,
+    ActionDecision, ApprovalDigest, ApprovalVerifier, AuthDecision, CallWindowQuota,
+    CustodyContract, LeaseEvaluator, ReceiptJournal,
 };
 use bulkhead_packs::{project_response_json, CapabilityPack, PackError, PackOperation};
 use chrono::{DateTime, Utc};
@@ -22,6 +22,24 @@ pub trait KillSwitchGate {
     fn check_operation(&self, op: &PackOperation, now: DateTime<Utc>) -> Result<(), McpError>;
 }
 
+/// Durable quota & cumulative spend claim evaluated atomically before upstream execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaClaimRequest<'a> {
+    pub lease_id: &'a str,
+    pub operation: &'a str,
+    pub resource: &'a str,
+    pub max_calls: u32,
+    pub max_calls_per_window: Option<CallWindowQuota>,
+    pub max_spend_cents: Option<u64>,
+    pub spend_cents: u64,
+    pub now: DateTime<Utc>,
+}
+
+/// Durable cross-process quota and spend ledger gate.
+pub trait QuotaGate {
+    fn claim(&self, req: &QuotaClaimRequest<'_>) -> Result<(), McpError>;
+}
+
 pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
     pub pack: CapabilityPack,
     pub evaluator: LeaseEvaluator,
@@ -30,6 +48,7 @@ pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
     pub approver: A,
     pub redactor: Option<Redactor>,
     pub kill_switch: Option<Box<dyn KillSwitchGate>>,
+    pub quota_gate: Option<Box<dyn QuotaGate>>,
 }
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
@@ -119,6 +138,8 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
                 rpc_error(id,-32002,"Capability URL blocked"),
             Err(McpError::KillSwitchActive) =>
                 rpc_error(id,-32003,"Kill switch active"),
+            Err(McpError::QuotaExceeded(_)) =>
+                rpc_error(id,-32004,"Quota or spend limit exceeded"),
             Err(_) => rpc_error(id,-32000,"Operation denied"),
         };
         Some(reply.to_string())
@@ -180,6 +201,31 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
             gate.check_operation(op, now)?;
         }
         let args = tool_args(op,resource,arguments)?;
+        let spend_cents = crate::http_executor::validate_and_extract_spend(op, &args)?;
+        let (lease_id, max_calls, max_calls_per_window, max_spend_cents) = {
+            let spec = self.evaluator.effective().spec();
+            let rule = spec
+                .rule(name)
+                .ok_or_else(|| McpError::OperationDenied("operation not in lease".into()))?;
+            if rule.max_spend_cents.is_some() && op.spend_field.is_none() {
+                return Err(McpError::OperationDenied(
+                    "lease requires spend_field on pack operation".into(),
+                ));
+            }
+            if (rule.max_calls_per_window.is_some() || rule.max_spend_cents.is_some())
+                && self.quota_gate.is_none()
+            {
+                return Err(McpError::OperationDenied(
+                    "durable quota gate required for windowed or spend-capped lease".into(),
+                ));
+            }
+            (
+                spec.lease_id.clone(),
+                rule.max_calls,
+                rule.max_calls_per_window,
+                rule.max_spend_cents,
+            )
+        };
         let auth = self.evaluator.authorize(name,resource,now)?;
         let decision = if op.step_up || matches!(auth,AuthDecision::RequireStepUp{..}) {
             // Mirror LeaseEvaluator::authorize. Only signed policy fields and
@@ -204,6 +250,18 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
         } else {
             ActionDecision::Allowed
         };
+        if let Some(gate) = &self.quota_gate {
+            gate.claim(&QuotaClaimRequest {
+                lease_id: &lease_id,
+                operation: name,
+                resource,
+                max_calls,
+                max_calls_per_window,
+                max_spend_cents,
+                spend_cents,
+                now,
+            })?;
+        }
         let raw = self.executor.execute(op,resource,&args)
             .map_err(|_|McpError::OperationDenied("execution failed".into()))?;
         let projected = project_response_json(&raw,&op.response_projection,op.deny_capability_urls,self.redactor.as_ref())?;

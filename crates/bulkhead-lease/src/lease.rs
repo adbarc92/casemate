@@ -1,4 +1,4 @@
-use crate::{encoding, LeaseError, LeaseSpec, OperationRule};
+use crate::{encoding, CallWindowQuota, LeaseError, LeaseSpec, OperationRule, MAX_WINDOW_SECS};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,10 @@ pub struct AttenuationParams {
     pub max_calls_cap: Option<u32>,
     pub expires_at_cap: Option<DateTime<Utc>>,
     pub delegable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls_per_window_cap: Option<CallWindowQuota>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spend_cents_cap: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +40,10 @@ pub struct AttenuationBlock {
     pub delegable: bool,
     pub actor_id: String,
     pub signature_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_calls_per_window_cap: Option<CallWindowQuota>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spend_cents_cap: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +99,20 @@ pub fn render_approval_digest(spec: &LeaseSpec) -> ApprovalDigest {
     }
 }
 
+fn validate_window(w: CallWindowQuota) -> Result<(), LeaseError> {
+    if w.limit == 0 || w.window_secs == 0 || w.window_secs > MAX_WINDOW_SECS {
+        return Err(LeaseError::InvalidLease("invalid max_calls_per_window"));
+    }
+    Ok(())
+}
+
+fn validate_spend_cap(cents: u64) -> Result<(), LeaseError> {
+    if cents == 0 || cents > i64::MAX as u64 {
+        return Err(LeaseError::InvalidLease("invalid max_spend_cents"));
+    }
+    Ok(())
+}
+
 fn validate_spec(spec: &LeaseSpec) -> Result<(), LeaseError> {
     if spec.lease_id.trim().is_empty()
         || spec.principal.trim().is_empty()
@@ -108,6 +130,12 @@ fn validate_spec(spec: &LeaseSpec) -> Result<(), LeaseError> {
     for rule in &spec.rules {
         if rule.operation.trim().is_empty() || rule.resources.is_empty() || rule.max_calls == 0 {
             return Err(LeaseError::InvalidLease("invalid operation rule"));
+        }
+        if let Some(w) = rule.max_calls_per_window {
+            validate_window(w)?;
+        }
+        if let Some(s) = rule.max_spend_cents {
+            validate_spend_cap(s)?;
         }
         if !ops.insert(rule.operation.as_str()) {
             return Err(LeaseError::InvalidLease("duplicate operation rule"));
@@ -235,12 +263,38 @@ fn apply_attenuation(
             }
             None => rule.max_calls,
         };
+        let max_calls_per_window = match (rule.max_calls_per_window, block.max_calls_per_window_cap) {
+            (parent, Some(cap)) => {
+                validate_window(cap)?;
+                if let Some(p) = parent {
+                    if cap.limit > p.limit || cap.window_secs < p.window_secs {
+                        return Err(LeaseError::Widening("max_calls_per_window"));
+                    }
+                }
+                Some(cap)
+            }
+            (parent, None) => parent,
+        };
+        let max_spend_cents = match (rule.max_spend_cents, block.max_spend_cents_cap) {
+            (parent, Some(cap)) => {
+                validate_spend_cap(cap)?;
+                if let Some(p) = parent {
+                    if cap > p {
+                        return Err(LeaseError::Widening("max_spend_cents"));
+                    }
+                }
+                Some(cap)
+            }
+            (parent, None) => parent,
+        };
         next_rules.push(OperationRule {
             operation: rule.operation.clone(),
             resources,
             max_calls,
             step_up: rule.step_up,
             risk_class: rule.risk_class,
+            max_calls_per_window,
+            max_spend_cents,
         });
     }
 
@@ -323,6 +377,8 @@ impl SignedLease {
             delegable: params.delegable,
             actor_id: params.actor_id,
             signature_b64: String::new(),
+            max_calls_per_window_cap: params.max_calls_per_window_cap,
+            max_spend_cents_cap: params.max_spend_cents_cap,
         };
         apply_attenuation(&current, &block, self.attenuations.len() + 1)?;
         let msg = block_signing_bytes(&block);

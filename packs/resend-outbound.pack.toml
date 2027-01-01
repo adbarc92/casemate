@@ -1,0 +1,91 @@
+# Bulkhead Audited Capability Pack — Policy-Bounded Outbound Email Relay (Resend)
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Enforces strict bare-address brand-domain pinning on `from` and `reply_to`, scalar
+# single-recipient `to` (no `cc`, `bcc`, or array fan-out), and read-only delivery/bounce
+# telemetry. Replace `mail.example.com` with your verified sending domain before live use,
+# and pair with a durable rolling-window lease quota (e.g. `max_calls_per_window`).
+
+id = "resend-outbound"
+version = "2.4.0"
+trust_tier = "AuditedRegistry"
+origin = "https://api.resend.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "resend.emails.send"
+method = "POST"
+path_template = "/emails"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["body", "idempotency_key"]
+response_projection = ["id"]
+deny_capability_urls = true
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["from", "to", "reply_to", "subject", "text", "html", "headers", "tags"]
+required_body_fields = ["from", "to", "subject", "text"]
+
+[operations.body_predicates.from]
+type = "EmailDomain"
+domain = "mail.example.com"
+
+[operations.body_predicates.reply_to]
+type = "EmailDomain"
+domain = "mail.example.com"
+
+[operations.body_predicates.to]
+type = "ScalarString"
+max_len = 254
+
+[operations.body_predicates.subject]
+type = "ScalarString"
+max_len = 200
+
+# Read-only delivery / bounce telemetry stays available at Kill Switch Level 1
+# while `resend.emails.send` (ExternalVisible) halts immediately at Level >= 1.
+
+[[operations]]
+id = "resend.emails.get"
+method = "GET"
+path_template = "/emails/{email_id}"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["email_id"]
+response_projection = ["id", "last_event", "created_at"]
+deny_capability_urls = true
+
+# Bulk batch sends, API key minting, and domain deletion remain denied by default.
+
+[[operations]]
+id = "resend.emails.batch"
+method = "POST"
+path_template = "/emails/batch"
+risk_class = "ExternalVisible"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "resend.api_keys.create"
+method = "POST"
+path_template = "/api-keys"
+risk_class = "MintsCredential"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "resend.domains.delete"
+method = "DELETE"
+path_template = "/domains/{domain_id}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true

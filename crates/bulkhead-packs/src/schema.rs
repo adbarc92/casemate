@@ -63,6 +63,29 @@ fn is_default_body_encoding(enc: &BodyEncoding) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum BodyPredicate {
+    /// Strict integer range `[min, max]` (rejects floats, strings, booleans, nulls).
+    IntRange { min: i64, max: i64 },
+    /// Exact allowlist of scalar string values.
+    OneOf { values: Vec<String> },
+    /// Strict bare email address (`local@domain`) pinned to an exact lowercase domain;
+    /// rejects display names, angle brackets, commas, whitespace, and control chars.
+    EmailDomain { domain: String },
+    /// Array length bound `1..=max` (or `0..=max` when `allow_empty = true`).
+    MaxArrayLen {
+        max: usize,
+        #[serde(default)]
+        allow_empty: bool,
+    },
+    /// Non-empty scalar string (never array/object/null), with optional max UTF-8 byte length.
+    ScalarString {
+        #[serde(default)]
+        max_len: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackOperation {
     pub id: String,
@@ -88,6 +111,14 @@ pub struct PackOperation {
     pub allowed_body_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_body: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_body_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub body_predicates: BTreeMap<String, BodyPredicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_scale_div: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,10 +220,15 @@ impl CapabilityPack {
                 }
             }
             if op.body_encoding == BodyEncoding::RawText
-                && (!op.allowed_body_fields.is_empty() || !op.pinned_body.is_empty())
+                && (!op.allowed_body_fields.is_empty()
+                    || !op.pinned_body.is_empty()
+                    || !op.required_body_fields.is_empty()
+                    || !op.body_predicates.is_empty()
+                    || op.spend_field.is_some()
+                    || op.spend_scale_div.is_some())
             {
                 return Err(PackError::InvalidPack(
-                    "RawText body_encoding cannot be combined with allowed_body_fields or pinned_body",
+                    "RawText body_encoding cannot be combined with structured body constraints",
                 ));
             }
             for field in &op.allowed_body_fields {
@@ -209,6 +245,35 @@ impl CapabilityPack {
                     || field.chars().any(char::is_control)
                 {
                     return Err(PackError::InvalidPack("invalid pinned_body key"));
+                }
+            }
+            if (!op.required_body_fields.is_empty()
+                || !op.body_predicates.is_empty()
+                || op.spend_field.is_some())
+                && !matches!(op.method.as_str(), "POST" | "PUT" | "PATCH")
+            {
+                return Err(PackError::InvalidPack(
+                    "body predicates, required_body_fields, and spend_field require POST, PUT, or PATCH",
+                ));
+            }
+            for path in &op.required_body_fields {
+                validate_body_path(path)?;
+                validate_body_path_allowed(op, path)?;
+            }
+            for (path, pred) in &op.body_predicates {
+                validate_body_path(path)?;
+                validate_body_path_allowed(op, path)?;
+                validate_body_predicate(pred)?;
+            }
+            if let Some(sf) = &op.spend_field {
+                validate_body_path(sf)?;
+                validate_body_path_allowed(op, sf)?;
+            }
+            if let Some(div) = op.spend_scale_div {
+                if div == 0 || op.spend_field.is_none() {
+                    return Err(PackError::InvalidPack(
+                        "spend_scale_div must be >= 1 and requires spend_field",
+                    ));
                 }
             }
         }
@@ -260,6 +325,102 @@ fn validate_resource_template(tmpl: &str) -> Result<(), PackError> {
     }
     if rest.contains('}') || seen.is_empty() {
         return Err(PackError::InvalidPack("invalid resource_template"));
+    }
+    Ok(())
+}
+
+fn validate_body_path(path: &str) -> Result<(), PackError> {
+    if path.is_empty() || path.contains('*') || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(PackError::InvalidPack("invalid body field path"));
+    }
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.is_empty() || parts.len() > 8 || parts.iter().any(|p| p.is_empty()) {
+        return Err(PackError::InvalidPack("invalid body field path"));
+    }
+    Ok(())
+}
+
+fn validate_body_path_allowed(op: &PackOperation, path: &str) -> Result<(), PackError> {
+    if op.allowed_body_fields.is_empty() {
+        return Ok(());
+    }
+    let root = path.split('.').next().unwrap_or("");
+    if op.allowed_body_fields.iter().any(|f| f == root) || op.pinned_body.contains_key(root) {
+        Ok(())
+    } else {
+        Err(PackError::InvalidPack(
+            "body predicate/required/spend path root not in allowed_body_fields or pinned_body",
+        ))
+    }
+}
+
+/// Validates a canonical lowercase DNS domain (no `@`, no trailing dot, at least two LDH labels).
+pub fn is_valid_email_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Validates a strict bare email address (`local@domain`) pinned to an exact lowercase `expected_domain`.
+/// Rejects RFC 5322 display names, angle brackets, commas, quotes, whitespace, and control chars.
+pub fn is_valid_email_for_domain(value: &str, expected_domain: &str) -> bool {
+    let Some((local, dom)) = value.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+')
+        })
+    {
+        return false;
+    }
+    dom == expected_domain && is_valid_email_domain(dom)
+}
+
+fn validate_body_predicate(pred: &BodyPredicate) -> Result<(), PackError> {
+    match pred {
+        BodyPredicate::IntRange { min, max } => {
+            if min > max {
+                return Err(PackError::InvalidPack("IntRange min must be <= max"));
+            }
+        }
+        BodyPredicate::OneOf { values } => {
+            if values.is_empty()
+                || values
+                    .iter()
+                    .any(|v| v.is_empty() || v.chars().any(char::is_control))
+            {
+                return Err(PackError::InvalidPack("invalid OneOf predicate values"));
+            }
+        }
+        BodyPredicate::EmailDomain { domain } => {
+            if !is_valid_email_domain(domain) {
+                return Err(PackError::InvalidPack("invalid EmailDomain domain"));
+            }
+        }
+        BodyPredicate::MaxArrayLen { max, .. } => {
+            if *max == 0 {
+                return Err(PackError::InvalidPack("MaxArrayLen max must be >= 1"));
+            }
+        }
+        BodyPredicate::ScalarString { max_len } => {
+            if max_len.is_some_and(|m| m == 0) {
+                return Err(PackError::InvalidPack("ScalarString max_len must be >= 1"));
+            }
+        }
     }
     Ok(())
 }

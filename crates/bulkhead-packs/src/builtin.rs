@@ -39,6 +39,10 @@ fn operation(
         param_prefixes: Default::default(),
         allowed_body_fields: Vec::new(),
         pinned_body: Default::default(),
+        required_body_fields: Vec::new(),
+        body_predicates: Default::default(),
+        spend_field: None,
+        spend_scale_div: None,
     }
 }
 

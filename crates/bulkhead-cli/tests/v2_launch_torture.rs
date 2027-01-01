@@ -47,6 +47,8 @@ fn concurrency_100_threads_exact_lease_budget_enforcement() {
             max_calls: 7,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
+            max_calls_per_window: None,
+            max_spend_cents: None,
         }],
     };
     let signed = SignedLease::issue_root(spec, &owner, &holder.verifying_key()).unwrap();
@@ -124,6 +126,8 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
                 max_calls: 10,
                 step_up: false,
                 risk_class: RiskClass::ReadOnly,
+                max_calls_per_window: None,
+                max_spend_cents: None,
             },
             OperationRule {
                 operation: "github.pr.review.submit".into(),
@@ -131,6 +135,8 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
                 max_calls: 2,
                 step_up: true,
                 risk_class: RiskClass::ExternalVisible,
+                max_calls_per_window: None,
+                max_spend_cents: None,
             },
         ],
     };
@@ -397,6 +403,8 @@ fn v2_perf_oracle_lease_projection_and_receipt_throughput() {
             max_calls: 10_000,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
+            max_calls_per_window: None,
+            max_spend_cents: None,
         }],
     };
     let signed = SignedLease::issue_root(spec, &owner, &holder.verifying_key()).unwrap();

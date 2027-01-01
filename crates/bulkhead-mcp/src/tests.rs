@@ -26,6 +26,7 @@ fn evaluator(now: DateTime<Utc>, contract: CustodyContract, rules: &[(&str,&str,
         rules: rules.iter().map(|&(operation,resource,step_up)| OperationRule {
             operation: operation.into(), resources: vec![resource.into()], max_calls: 2, step_up,
             risk_class: if step_up { RiskClass::ExternalVisible } else { RiskClass::ReadOnly },
+            max_calls_per_window: None, max_spend_cents: None,
         }).collect(),
     };
     let signed = SignedLease::issue_root(spec,&key(1),&key(2).verifying_key()).unwrap();
@@ -63,6 +64,7 @@ fn server(now: DateTime<Utc>, approve: bool) -> Server {
         approver: DeterministicTestApprover::new(approve),
         redactor: Some(Redactor::from_secrets(&[&SecretString::new(SECRET.into())])),
         kill_switch: None,
+        quota_gate: None,
     }
 }
 
@@ -302,4 +304,186 @@ fn mcp_kill_switch_gate_blocks_dynamically_by_risk_class_and_preserves_budget() 
             ActionDecision::StepUpApproved,
         ],
     );
+}
+
+#[test]
+fn body_predicates_spend_scaling_and_durable_quota_gate_fail_closed() {
+    use bulkhead_packs::{CapabilityPack, PackOperation};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let pack = CapabilityPack::from_toml(
+        r#"
+id = "pred-spend-test"
+version = "1.0.0"
+trust_tier = "AuditedRegistry"
+origin = "https://api.example.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "campaign.create"
+method = "POST"
+path_template = "/v1/campaigns"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["body"]
+response_projection = ["id"]
+deny_capability_urls = true
+allowed_body_fields = ["from", "status", "tags", "budget"]
+required_body_fields = ["from", "status", "budget.amount_micros"]
+spend_field = "budget.amount_micros"
+spend_scale_div = 10000
+
+[operations.body_predicates.from]
+type = "EmailDomain"
+domain = "mail.example.com"
+
+[operations.body_predicates.status]
+type = "OneOf"
+values = ["PAUSED", "ACTIVE"]
+
+[operations.body_predicates.tags]
+type = "MaxArrayLen"
+max = 2
+
+[operations.body_predicates."budget.amount_micros"]
+type = "IntRange"
+min = 10000
+max = 50000000
+"#,
+    )
+    .unwrap();
+    pack.validate("https://api.example.com").unwrap();
+
+    struct OkExec(Cell<usize>);
+    impl PackExecutor for OkExec {
+        fn execute(&self, _op: &PackOperation, _resource: &str, _args: &Value) -> Result<Value, McpError> {
+            self.0.set(self.0.get() + 1);
+            Ok(json!({"id": "cmp_1"}))
+        }
+    }
+
+    struct SpendGate {
+        spent: Arc<AtomicU64>,
+        cap: u64,
+    }
+    impl QuotaGate for SpendGate {
+        fn claim(&self, req: &QuotaClaimRequest<'_>) -> Result<(), McpError> {
+            let prev = self.spent.load(Ordering::SeqCst);
+            let next = prev.saturating_add(req.spend_cents);
+            if next > self.cap {
+                return Err(McpError::QuotaExceeded("spend exceeded".into()));
+            }
+            self.spent.store(next, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let now = Utc::now();
+    let spec = LeaseSpec {
+        lease_id: "spend-lease".into(),
+        principal: "agent".into(),
+        issued_at: now - Duration::minutes(1),
+        expires_at: now + Duration::hours(1),
+        policy_version: "v2.4".into(),
+        contract: CustodyContract::Brokered,
+        delegable: false,
+        max_delegation_depth: 0,
+        rules: vec![OperationRule {
+            operation: "campaign.create".into(),
+            resources: vec!["ad-account:1".into()],
+            max_calls: 10,
+            step_up: false,
+            risk_class: RiskClass::ExternalVisible,
+            max_calls_per_window: Some(CallWindowQuota {
+                limit: 10,
+                window_secs: 86_400,
+            }),
+            max_spend_cents: Some(500),
+        }],
+    };
+    let signed = SignedLease::issue_root(spec, &key(1), &key(2).verifying_key()).unwrap();
+    let eff = signed.verify(&key(1).verifying_key(), now).unwrap();
+
+    // Missing quota_gate on a spend/window-capped lease MUST fail closed!
+    let mut no_gate_srv = McpServer {
+        pack: pack.clone(),
+        evaluator: LeaseEvaluator::new(eff.clone()),
+        journal: ReceiptJournal::new(key(3)),
+        executor: OkExec(Cell::new(0)),
+        approver: DeterministicTestApprover::new(false),
+        redactor: None,
+        kill_switch: None,
+        quota_gate: None,
+    };
+    let valid_call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "campaign.create",
+            "arguments": {
+                "resource": "ad-account:1",
+                "body": {
+                    "from": "ops@mail.example.com",
+                    "status": "PAUSED",
+                    "tags": ["a"],
+                    "budget": { "amount_micros": 2500001 }
+                }
+            }
+        }
+    });
+    let r = serde_json::from_str::<Value>(
+        &no_gate_srv.handle_jsonrpc_line(&valid_call.to_string(), now).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r["error"]["code"], -32000);
+    assert_eq!(no_gate_srv.executor.0.get(), 0);
+
+    // Attach SpendGate (500 cents cap).
+    let spent = Arc::new(AtomicU64::new(0));
+    let mut srv = McpServer {
+        pack,
+        evaluator: LeaseEvaluator::new(eff),
+        journal: ReceiptJournal::new(key(3)),
+        executor: OkExec(Cell::new(0)),
+        approver: DeterministicTestApprover::new(false),
+        redactor: None,
+        kill_switch: None,
+        quota_gate: Some(Box::new(SpendGate {
+            spent: spent.clone(),
+            cap: 500,
+        })),
+    };
+
+    // Negative predicate tests: spoofed email display name, wrong domain, bad enum, >max array, out-of-range int, float.
+    for bad_body in [
+        json!({"from": "Owner <ops@mail.example.com>", "status": "PAUSED", "budget": {"amount_micros": 10000}}),
+        json!({"from": "ops@evil.example", "status": "PAUSED", "budget": {"amount_micros": 10000}}),
+        json!({"from": "ops@mail.example.com", "status": "DELETED", "budget": {"amount_micros": 10000}}),
+        json!({"from": "ops@mail.example.com", "status": "PAUSED", "tags": ["a","b","c"], "budget": {"amount_micros": 10000}}),
+        json!({"from": "ops@mail.example.com", "status": "PAUSED", "budget": {"amount_micros": 99999999}}),
+        json!({"from": "ops@mail.example.com", "status": "PAUSED", "budget": {"amount_micros": 10000.5}}),
+        json!({"from": "ops@mail.example.com", "status": "PAUSED"}),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "campaign.create", "arguments": { "resource": "ad-account:1", "body": bad_body } }
+        });
+        let resp: Value = serde_json::from_str(&srv.handle_jsonrpc_line(&req.to_string(), now).unwrap()).unwrap();
+        assert!(resp["error"].is_object(), "expected rejection for {bad_body}");
+    }
+    assert_eq!(srv.executor.0.get(), 0);
+    assert_eq!(spent.load(Ordering::SeqCst), 0);
+
+    // Valid call with 2,500,001 micros -> div_ceil(10_000) == 251 cents (rounds UP!).
+    let ok1: Value = serde_json::from_str(&srv.handle_jsonrpc_line(&valid_call.to_string(), now).unwrap()).unwrap();
+    assert_eq!(ok1["result"]["isError"], false);
+    assert_eq!(spent.load(Ordering::SeqCst), 251);
+
+    // Second identical call (251 + 251 = 502 > 500) -> blocked with -32004!
+    let over: Value = serde_json::from_str(&srv.handle_jsonrpc_line(&valid_call.to_string(), now).unwrap()).unwrap();
+    assert_eq!(over["error"]["code"], -32004);
+    assert_eq!(srv.executor.0.get(), 1);
 }

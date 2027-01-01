@@ -39,8 +39,8 @@ fn all_repo_packs_parse_validate_and_enforce_fail_closed_invariants() {
     collect_pack_files(&root, &mut files);
     files.sort();
     assert!(
-        files.len() >= 5,
-        "expected at least 5 canonical pack files in {}, found {}",
+        files.len() >= 8,
+        "expected at least 8 canonical pack files in {}, found {}",
         root.display(),
         files.len()
     );
@@ -232,4 +232,72 @@ fn cloudflare_deploy_pack_pins_secret_text_projects_json_settings_and_denies_des
     ] {
         assert!(pack.operation(denied).unwrap().denied_by_default);
     }
+}
+
+#[test]
+fn v2_4_generic_outbound_github_org_and_capped_ads_packs_enforce_policy_bounds() {
+    use bulkhead_packs::BodyPredicate;
+
+    // 1. resend-outbound.pack.toml: strict EmailDomain on from/reply_to, scalar `to`, no cc/bcc, batch denied.
+    let resend = CapabilityPack::from_toml(
+        &fs::read_to_string(packs_root().join("resend-outbound.pack.toml")).unwrap(),
+    )
+    .unwrap();
+    resend.validate("https://api.resend.com").unwrap();
+    let send = resend.operation("resend.emails.send").unwrap();
+    assert!(!send.allowed_body_fields.iter().any(|f| f == "cc" || f == "bcc"));
+    assert!(matches!(
+        send.body_predicates.get("from"),
+        Some(BodyPredicate::EmailDomain { .. })
+    ));
+    assert!(matches!(
+        send.body_predicates.get("reply_to"),
+        Some(BodyPredicate::EmailDomain { .. })
+    ));
+    assert!(matches!(
+        send.body_predicates.get("to"),
+        Some(BodyPredicate::ScalarString { .. })
+    ));
+    assert!(resend.operation("resend.emails.batch").unwrap().denied_by_default);
+    assert!(resend.operation("resend.api_keys.create").unwrap().denied_by_default);
+    assert!(resend.operation("resend.domains.delete").unwrap().denied_by_default);
+
+    // 2. github-org-publish.pack.toml: org/repo scoped writes, destructive & secret ops denied.
+    let gh = CapabilityPack::from_toml(
+        &fs::read_to_string(packs_root().join("github-org-publish.pack.toml")).unwrap(),
+    )
+    .unwrap();
+    gh.validate("https://api.github.com").unwrap();
+    assert_eq!(
+        gh.operation("github.org.repos.create")
+            .unwrap()
+            .resource_template
+            .as_deref(),
+        Some("gh-org:{org}")
+    );
+    for denied in [
+        "github.repo.delete",
+        "github.org.members.put",
+        "github.actions.secrets.put",
+    ] {
+        assert!(gh.operation(denied).unwrap().denied_by_default);
+    }
+
+    // 3. ads-campaign-capped.pack.toml: required end_time, pinned USD, IntRange + spend_field.
+    let ads = CapabilityPack::from_toml(
+        &fs::read_to_string(packs_root().join("ads-campaign-capped.pack.toml")).unwrap(),
+    )
+    .unwrap();
+    ads.validate("https://ads-api.example.com").unwrap();
+    let create = ads.operation("ads.campaigns.create").unwrap();
+    assert_eq!(create.spend_field.as_deref(), Some("lifetime_budget_cents"));
+    assert_eq!(create.spend_scale_div, Some(1));
+    assert!(create.required_body_fields.iter().any(|f| f == "end_time"));
+    assert_eq!(create.pinned_body.get("currency"), Some(&json!("USD")));
+    assert!(matches!(
+        create.body_predicates.get("lifetime_budget_cents"),
+        Some(BodyPredicate::IntRange { min: 100, max: 5000 })
+    ));
+    assert!(ads.operation("ads.billing.methods.create").unwrap().denied_by_default);
+    assert!(ads.operation("ads.accounts.delete").unwrap().denied_by_default);
 }

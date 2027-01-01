@@ -133,6 +133,8 @@ fn v2_cli_lease_verify_accepts_attenuated_and_rejects_wrong_owner() {
             max_calls: 10,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
+            max_calls_per_window: None,
+            max_spend_cents: None,
         }],
     };
     let root = SignedLease::issue_root(spec, &owner, &agent_a.verifying_key()).unwrap();
@@ -147,6 +149,8 @@ fn v2_cli_lease_verify_accepts_attenuated_and_rejects_wrong_owner() {
                 max_calls_cap: Some(3),
                 expires_at_cap: Some(now + Duration::minutes(10)),
                 delegable: false,
+                max_calls_per_window_cap: None,
+                max_spend_cents_cap: None,
             },
         )
         .unwrap();

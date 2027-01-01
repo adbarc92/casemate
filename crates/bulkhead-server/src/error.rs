@@ -38,6 +38,7 @@ pub fn classify(err: &BulkheadError) -> (StatusCode, &'static str) {
         DestinationPinRequired(_) => (StatusCode::CONFLICT, "destination_pin_required"),
         ReplayDetected(_) => (StatusCode::CONFLICT, "replay_detected"),
         KillSwitchActive(_) => (StatusCode::LOCKED, "killswitch_active"),
+        QuotaExceeded(_) => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
         AdapterError(_) => (StatusCode::BAD_GATEWAY, "adapter_error"),
         CryptoError(_) | StorageError(_) | AuditCorrupt(_) | Internal(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")

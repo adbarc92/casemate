@@ -1,0 +1,93 @@
+# Bulkhead Audited Capability Pack — Cumulative Spend-Capped Ad Campaign API (Reference Template)
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Demonstrates declarative per-request numeric bounds (`IntRange`), required `end_time`,
+# pinned currency (`USD`), and broker-enforced cumulative spend accounting (`spend_field` +
+# `spend_scale_div`) backed by Bulkhead's durable SQLite lease quota ledger.
+# Replace `origin` and paths to match your target advertising API before live use.
+
+id = "ads-campaign-capped"
+version = "2.4.0"
+trust_tier = "AuditedRegistry"
+origin = "https://ads-api.example.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "ads.campaigns.create"
+method = "POST"
+path_template = "/v1/accounts/{account_id}/campaigns"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "body", "idempotency_key"]
+response_projection = ["id", "name", "status", "lifetime_budget_cents", "currency"]
+deny_capability_urls = true
+resource_template = "ad-account:{account_id}"
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["name", "currency", "status", "lifetime_budget_cents", "end_time", "targeting"]
+required_body_fields = ["name", "currency", "status", "lifetime_budget_cents", "end_time"]
+pinned_body = { currency = "USD" }
+spend_field = "lifetime_budget_cents"
+spend_scale_div = 1
+
+[operations.body_predicates.name]
+type = "ScalarString"
+max_len = 128
+
+[operations.body_predicates.status]
+type = "OneOf"
+values = ["PAUSED", "ACTIVE"]
+
+[operations.body_predicates.lifetime_budget_cents]
+type = "IntRange"
+min = 100
+max = 5000
+
+[[operations]]
+id = "ads.campaigns.pause"
+method = "POST"
+path_template = "/v1/accounts/{account_id}/campaigns/{campaign_id}"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "campaign_id", "body"]
+response_projection = ["id", "status"]
+deny_capability_urls = true
+resource_template = "ad-account:{account_id}"
+allowed_body_fields = ["status"]
+pinned_body = { status = "PAUSED" }
+
+[[operations]]
+id = "ads.metrics.read"
+method = "GET"
+path_template = "/v1/accounts/{account_id}/campaigns/{campaign_id}/metrics"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "campaign_id"]
+response_projection = ["campaign_id", "impressions", "clicks", "spend_cents", "conversions"]
+deny_capability_urls = true
+resource_template = "ad-account:{account_id}"
+
+# Billing-method mutation and account deletion remain denied by default.
+
+[[operations]]
+id = "ads.billing.methods.create"
+method = "POST"
+path_template = "/v1/accounts/{account_id}/billing_methods"
+risk_class = "MintsCredential"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "ads.accounts.delete"
+method = "DELETE"
+path_template = "/v1/accounts/{account_id}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true

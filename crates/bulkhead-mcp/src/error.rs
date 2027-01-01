@@ -22,6 +22,8 @@ pub enum McpError {
     RootDisclosedOptInRequired,
     #[error("kill switch active")]
     KillSwitchActive,
+    #[error("quota or spend limit exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 }

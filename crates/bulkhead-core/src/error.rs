@@ -34,6 +34,9 @@ pub enum BulkheadError {
     #[error("kill switch active: {0}")]
     KillSwitchActive(String),
 
+    #[error("quota or spend limit exceeded: {0}")]
+    QuotaExceeded(String),
+
     #[error("egress blocked: {0}")]
     EgressBlocked(String),
 

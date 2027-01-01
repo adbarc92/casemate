@@ -159,3 +159,53 @@ fn builtins_pin_origins_and_gate_github_actions() {
     assert!(logs.step_up && logs.denied_by_default);
     assert!(github.operation("github.unknown").is_none());
 }
+
+#[test]
+fn body_predicate_and_spend_field_validation_fails_closed() {
+    assert!(is_valid_email_for_domain("ops@mail.example.com", "mail.example.com"));
+    for bad in [
+        "Ops <ops@mail.example.com>",
+        "ops@sub.mail.example.com",
+        "ops@MAIL.EXAMPLE.COM",
+        "ops@other.example",
+        "a,b@mail.example.com",
+        "ops@mail.example.com\r\nBcc: evil@example.com",
+        ".leading@mail.example.com",
+        "two..dots@mail.example.com",
+        "@mail.example.com",
+        "plain-without-at",
+    ] {
+        assert!(!is_valid_email_for_domain(bad, "mail.example.com"), "accepted {bad:?}");
+    }
+
+    let mut pack = builtin_github_pack();
+    // GET op cannot carry body_predicates or spend_field.
+    pack.operations[0].spend_field = Some("amount_cents".into());
+    assert!(pack.validate(&pack.origin).is_err());
+    pack.operations[0].spend_field = None;
+
+    // POST op with invalid IntRange (min > max), empty OneOf, invalid EmailDomain, or orphan spend_scale_div fails.
+    let post_idx = pack
+        .operations
+        .iter()
+        .position(|o| o.method == "POST")
+        .unwrap();
+    pack.operations[post_idx].spend_scale_div = Some(100);
+    assert!(pack.validate(&pack.origin).is_err());
+    pack.operations[post_idx].spend_scale_div = None;
+
+    pack.operations[post_idx].body_predicates.insert(
+        "budget".into(),
+        BodyPredicate::IntRange { min: 500, max: 100 },
+    );
+    assert!(pack.validate(&pack.origin).is_err());
+    pack.operations[post_idx].body_predicates.insert(
+        "budget".into(),
+        BodyPredicate::EmailDomain {
+            domain: "BAD_DOMAIN".into(),
+        },
+    );
+    assert!(pack.validate(&pack.origin).is_err());
+    pack.operations[post_idx].body_predicates.clear();
+    pack.validate(&pack.origin).unwrap();
+}

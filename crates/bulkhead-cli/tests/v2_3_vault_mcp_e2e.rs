@@ -147,6 +147,8 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
             max_calls: 10,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
+            max_calls_per_window: None,
+            max_spend_cents: None,
         }],
     };
     let spec_path = root.join("lease.spec.json");
@@ -472,6 +474,8 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
             max_calls: 5,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
+            max_calls_per_window: None,
+            max_spend_cents: None,
         }],
     };
     let spec_path = root.join("spec.json");

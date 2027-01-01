@@ -1,0 +1,106 @@
+# Bulkhead Audited Capability Pack — Scoped GitHub Organization Repo & Release Publishing
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Scoped strictly to creating repos within a lease-bound organization, committing file contents,
+# publishing releases, and dispatching pinned GitHub Actions workflows. Repository deletion,
+# membership administration, and Actions secret writes remain denied by default.
+
+id = "github-org-publish"
+version = "2.4.0"
+trust_tier = "AuditedRegistry"
+origin = "https://api.github.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "github.org.repos.create"
+method = "POST"
+path_template = "/orgs/{org}/repos"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["org", "body"]
+response_projection = ["id", "full_name", "html_url", "private", "default_branch"]
+deny_capability_urls = true
+resource_template = "gh-org:{org}"
+allowed_body_fields = ["name", "description", "homepage", "private", "has_issues", "auto_init"]
+required_body_fields = ["name"]
+
+[operations.body_predicates.name]
+type = "ScalarString"
+max_len = 100
+
+[[operations]]
+id = "github.repo.contents.put"
+method = "PUT"
+path_template = "/repos/{owner}/{repo}/contents/{file_path}"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["owner", "repo", "file_path", "body"]
+response_projection = ["content.name", "content.path", "content.sha", "commit.sha"]
+deny_capability_urls = true
+resource_template = "repo:{owner}/{repo}"
+allowed_body_fields = ["message", "content", "branch", "sha"]
+required_body_fields = ["message", "content"]
+
+[[operations]]
+id = "github.repo.releases.create"
+method = "POST"
+path_template = "/repos/{owner}/{repo}/releases"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["owner", "repo", "body"]
+response_projection = ["id", "tag_name", "html_url", "draft", "prerelease"]
+deny_capability_urls = true
+resource_template = "repo:{owner}/{repo}"
+allowed_body_fields = ["tag_name", "target_commitish", "name", "body", "draft", "prerelease"]
+required_body_fields = ["tag_name", "name"]
+
+[[operations]]
+id = "github.actions.workflow.dispatch"
+method = "POST"
+path_template = "/repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["owner", "repo", "workflow_id", "body"]
+response_projection = ["ok"]
+deny_capability_urls = true
+resource_template = "repo:{owner}/{repo}"
+allowed_body_fields = ["ref", "inputs"]
+required_body_fields = ["ref"]
+
+# Destructive repository deletion, org membership admin, and secret writes remain denied.
+
+[[operations]]
+id = "github.repo.delete"
+method = "DELETE"
+path_template = "/repos/{owner}/{repo}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "github.org.members.put"
+method = "PUT"
+path_template = "/orgs/{org}/memberships/{username}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "github.actions.secrets.put"
+method = "PUT"
+path_template = "/repos/{owner}/{repo}/actions/secrets/{secret_name}"
+risk_class = "MintsCredential"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true

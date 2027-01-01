@@ -362,6 +362,12 @@ pub enum LeaseCmd {
         allowed_resources: Vec<String>,
         #[arg(long)]
         max_calls_cap: Option<u32>,
+        #[arg(long, requires = "max_calls_per_window_secs")]
+        max_calls_per_window_limit: Option<u32>,
+        #[arg(long, requires = "max_calls_per_window_limit")]
+        max_calls_per_window_secs: Option<u64>,
+        #[arg(long)]
+        max_spend_cents_cap: Option<u64>,
         #[arg(long)]
         ttl_secs: Option<i64>,
         #[arg(long)]
@@ -428,6 +434,9 @@ pub enum McpCmd {
         /// Enforce the signed kill switch from --db + --keys-dir even in --secret-env mode.
         #[arg(long)]
         enforce_killswitch: bool,
+        /// Enforce durable SQLite quota & spend limits from --db even in --secret-env mode.
+        #[arg(long)]
+        enforce_quotas: bool,
         /// Optional JSONL file to persist signed ActionReceipts.
         #[arg(long)]
         receipts_file: Option<PathBuf>,

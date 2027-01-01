@@ -4,7 +4,7 @@ mod audit;
 mod sqlite;
 
 pub use audit::AuditVerificationReport;
-pub use sqlite::SqliteStore;
+pub use sqlite::{LeaseQuotaClaim, LeaseQuotaUsage, SqliteStore};
 
 use bulkhead_core::{
     Action, AuditEntry, NewAuditEvent, Result, SecretMeta, SignedKillSwitch, StoredSecretRecord,
@@ -64,6 +64,10 @@ storage_backend! {
     fn get_killswitch(&self) -> Result<Option<SignedKillSwitch>>;
     /// Persist an already verified signature, rejecting sequence rollback.
     fn save_killswitch(&self, state: &SignedKillSwitch, now: DateTime<Utc>) -> Result<()>;
+
+    /// Atomically enforce durable lifetime calls, rolling-window rate limit, and cumulative spend
+    /// for a lease operation before upstream execution.
+    fn claim_lease_quota(&self, claim: &LeaseQuotaClaim<'_>) -> Result<LeaseQuotaUsage>;
 }
 
 #[cfg(test)]

@@ -1,11 +1,16 @@
 # Bulkhead — Repo Status
 
-**Branch:** `main` (v2.3.0) | **Updated:** `2027-01-01` | **Status:** v2.3 production finish verified (`cargo test --workspace` 100% pass across all 10 crates, `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings, release torture & perf oracle green, Atlas v2 `E2`/`block` mode with 4/4 sabotage proofs)
+**Branch:** `main` (v2.4.0) | **Updated:** `2027-01-01` | **Status:** v2.4 durable quotas, cumulative spend ceilings & unified body predicates verified (`cargo test --workspace` 100% pass across all 10 crates, `cargo clippy --workspace --all-targets -- -D warnings` 0 warnings, Atlas v2 `E2`/`block` mode with 4/4 sabotage proofs)
 
 See [`docs/PHILOSOPHY-AND-DECISIONS.md`](PHILOSOPHY-AND-DECISIONS.md) for the consolidated Bulwark automation philosophy, full cross-repo decision ledger, root-cause inventory, and roadmap.
 
 ## What Shipped
 Platform-agnostic **Agent Custody & Delegated Authority Broker** in Rust (10-crate workspace, Apache-2.0, zero paywalls, zero system MITM Root CA, `#![forbid(unsafe_code)]` across core/crypto/lease/packs/mcp/cli):
+
+### v2.4 Durable Rolling-Window Quotas, Cumulative Spend Ceilings & Body Predicates (`2027-01-01`)
+- **Durable SQLite Quota & Spend Ledger (`bulkhead-store`, `bulkhead-lease`, `bulkhead-mcp`, `bulkhead-cli`)** — Added `CallWindowQuota` (`max_calls_per_window { limit, window_secs }`) and `max_spend_cents` to `OperationRule` + monotonic attenuation in `AttenuationBlock` (`bulkhead lease attenuate`), backed by an atomic `lease_usage_events` SQLite ledger (`TransactionBehavior::Immediate`, cross-process & respawn persistent, backward-clock safe). `McpServer` fails closed if a windowed/spend-capped lease lacks a durable `QuotaGate` or `spend_field` and returns JSON-RPC `-32004` (`QuotaExceeded`) with a signed `Denied` receipt when limits are reached.
+- **Unified `body_predicates` Engine (`bulkhead-packs`, `bulkhead-mcp`)** — Added declarative nested dot-path `required_body_fields`, `body_predicates` (`IntRange`, `OneOf`, strict bare-address `EmailDomain`, `MaxArrayLen`, `ScalarString`), and `spend_field` + `spend_scale_div` (always rounding up via `div_ceil`) validated in `CapabilityPack::validate()` and enforced before quota claim and upstream HTTP dispatch.
+- **Generic Open-Source Capability Packs (`packs/`)** — Added audited `packs/resend-outbound.pack.toml`, `packs/github-org-publish.pack.toml`, and `packs/ads-campaign-capped.pack.toml`, validated automatically in `crates/bulkhead-packs/tests/packs_registry.rs`.
 
 ### v2.3 Vault-Backed MCP Custody, Private-ACL Key Ergonomics, Cutover Packs & Atlas `E2`/`block` (`2027-01-01`)
 - **Vault-backed `bulkhead mcp serve` (`bulkhead-cli`, `bulkhead-mcp`)** — Added `--secret <NAME> [--tenant <T>] [--vault <V>]` (with `--owner-pubkey-file` support) loading encrypted credentials directly from Bulkhead's write-only SQLite vault (`--db` + `--keys-dir`) with zero raw credentials in the caller's environment. Enforces owner-bound `allowed_targets` == `http:<canonical-host>` + `destination_pin_hash` integrity before decrypting, verifies the vault audit chain, and records value-free `mcp_session_open` audit events.

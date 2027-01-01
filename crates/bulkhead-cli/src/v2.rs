@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bulkhead_core::{
-    validate_slug, Action, CanonicalHost, NewAuditEvent, SecretName, SecretString,
+    validate_slug, Action, BulkheadError, CanonicalHost, NewAuditEvent, SecretName, SecretString,
     StoredSecretRecord,
 };
 use bulkhead_crypto::{
@@ -15,18 +15,19 @@ use bulkhead_crypto::{
 use bulkhead_guard::Redactor;
 use bulkhead_lease::{
     render_approval_digest, verify_receipt_chain, ActionReceipt, ApprovalDigest, ApprovalVerifier,
-    AttenuationParams, CustodyBackend, LeaseError, LeaseEvaluator, LeaseSpec, ReceiptJournal,
-    SameUidCustody, SignedLease, WindowsServiceDescriptor,
+    AttenuationParams, CallWindowQuota, CustodyBackend, LeaseError, LeaseEvaluator, LeaseSpec,
+    ReceiptJournal, SameUidCustody, SignedLease, WindowsServiceDescriptor,
 };
 use bulkhead_mcp::{
     apply_workspace_migration, run_pinned_redacted, scan_workspace_for_secrets, HttpPackExecutor,
     KillSwitchGate, McpError, McpServer, PersistentReceiptStore, PinnedCommandSpec,
+    QuotaClaimRequest, QuotaGate,
 };
 use bulkhead_packs::{
     builtin_cloudflare_pack, builtin_github_pack, builtin_private_saas_sample_pack,
     compile_openapi_json, CapabilityPack, PackOperation, PackRiskClass,
 };
-use bulkhead_store::SqliteStore;
+use bulkhead_store::{LeaseQuotaClaim, SqliteStore};
 use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::{json, Value};
@@ -181,6 +182,31 @@ impl KillSwitchGate for StoreKillSwitchGate {
     }
 }
 
+struct StoreQuotaGate {
+    store: Arc<SqliteStore>,
+}
+
+impl QuotaGate for StoreQuotaGate {
+    fn claim(&self, req: &QuotaClaimRequest<'_>) -> Result<(), McpError> {
+        self.store
+            .claim_lease_quota(&LeaseQuotaClaim {
+                lease_id: req.lease_id,
+                operation: req.operation,
+                resource: req.resource,
+                max_calls: req.max_calls,
+                window: req.max_calls_per_window.map(|w| (w.limit, w.window_secs)),
+                max_spend_cents: req.max_spend_cents,
+                spend_cents: req.spend_cents,
+                now: req.now,
+            })
+            .map(|_| ())
+            .map_err(|err| match err {
+                BulkheadError::QuotaExceeded(msg) => McpError::QuotaExceeded(msg),
+                _ => McpError::OperationDenied("durable quota check failed".into()),
+            })
+    }
+}
+
 fn load_pack(pack_arg: &str) -> Result<CapabilityPack> {
     match pack_arg.to_ascii_lowercase().as_str() {
         "github" => Ok(builtin_github_pack()),
@@ -287,6 +313,9 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
             allowed_operations,
             allowed_resources,
             max_calls_cap,
+            max_calls_per_window_limit,
+            max_calls_per_window_secs,
+            max_spend_cents_cap,
             ttl_secs,
             delegable,
             out,
@@ -298,6 +327,10 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
             let signing_key = load_signing_key(&holder_key)?;
             let next_holder = parse_verifying_key(&next_holder_pubkey_b64)?;
             let expires_at_cap = ttl_secs.map(|s| Utc::now() + Duration::seconds(s));
+            let max_calls_per_window_cap = match (max_calls_per_window_limit, max_calls_per_window_secs) {
+                (Some(limit), Some(window_secs)) => Some(CallWindowQuota { limit, window_secs }),
+                _ => None,
+            };
             let params = AttenuationParams {
                 actor_id,
                 allowed_operations: if allowed_operations.is_empty() {
@@ -313,6 +346,8 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
                 max_calls_cap,
                 expires_at_cap,
                 delegable,
+                max_calls_per_window_cap,
+                max_spend_cents_cap,
             };
             let child = parent.attenuate(&signing_key, &next_holder, params)?;
             fs::write(&out, serde_json::to_string_pretty(&child)?)
@@ -394,6 +429,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
             vault,
             secret_env,
             enforce_killswitch,
+            enforce_quotas,
             receipts_file,
             checkpoint_file,
             loopback_override,
@@ -412,80 +448,99 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
             let effective = signed_lease.verify(&owner_key, now)?;
             let daemon_signing_key = load_signing_key(&daemon_key)?;
 
-            let (credential, kill_switch): (SecretString, Option<Box<dyn KillSwitchGate>>) =
-                if let Some(secret_name_raw) = secret {
-                    let tenant = validate_slug(&tenant, "tenant")?;
-                    let vault = validate_slug(&vault, "vault")?;
-                    let secret_name = SecretName::parse(&secret_name_raw)?;
+            let (credential, kill_switch, quota_gate) = if let Some(secret_name_raw) = secret {
+                let tenant = validate_slug(&tenant, "tenant")?;
+                let vault = validate_slug(&vault, "vault")?;
+                let secret_name = SecretName::parse(&secret_name_raw)?;
+                ensure!(
+                    fs::symlink_metadata(&opts.db).is_ok_and(|m| m.is_file()),
+                    "vault database {} does not exist or is not a regular file",
+                    opts.db.display()
+                );
+                let keyring = keys::vault_keyring(opts)?;
+                let ks_verifier = keys::killswitch_verifier(opts)?;
+                let store = Arc::new(SqliteStore::open(&opts.db)?);
+                store.assert_audit_chain_valid()?;
+                let gate = StoreKillSwitchGate::open(store.clone(), ks_verifier, now)?;
+
+                let rec = store.get_secret_record(&tenant, &vault, secret_name.as_str())?;
+                let bound_target = verify_secret_origin_binding(
+                    &rec,
+                    &loaded_pack,
+                    loopback_override.as_deref(),
+                )?;
+
+                let owner = SecretOwner {
+                    tenant: &rec.meta.tenant,
+                    vault: &rec.meta.vault,
+                    name: &rec.meta.name,
+                    version: rec.meta.version,
+                };
+                let decrypted_bytes = keyring.decrypt(&owner, &rec.ciphertext)?;
+                let text = std::str::from_utf8(decrypted_bytes.expose_bytes())
+                    .map_err(|_| anyhow::anyhow!("vault secret is not valid UTF-8"))?;
+                let cred = SecretString::new(text.to_owned());
+                drop(decrypted_bytes);
+
+                store.append_audit(
+                    &NewAuditEvent {
+                        actor_id: format!("mcp:{}", effective.spec().principal),
+                        tenant: rec.meta.tenant.clone(),
+                        action: "mcp_session_open".into(),
+                        target: bound_target,
+                        secret_names: vec![rec.meta.name.clone()],
+                        secret_fingerprints: vec![rec.meta.fingerprint.clone()],
+                        jti: None,
+                        outcome: "ok".into(),
+                        detail: format!(
+                            "pack={} lease_id={} vault={}",
+                            loaded_pack.id, effective.spec().lease_id, rec.meta.vault
+                        ),
+                    },
+                    now,
+                )?;
+                let q_gate = StoreQuotaGate { store };
+                (
+                    cred,
+                    Some(Box::new(gate) as Box<dyn KillSwitchGate>),
+                    Some(Box::new(q_gate) as Box<dyn QuotaGate>),
+                )
+            } else if let Some(env_name) = secret_env {
+                let raw_secret = std::env::var(&env_name)
+                    .with_context(|| format!("environment variable {env_name} is not set"))?;
+                let store = if enforce_killswitch || enforce_quotas {
                     ensure!(
                         fs::symlink_metadata(&opts.db).is_ok_and(|m| m.is_file()),
                         "vault database {} does not exist or is not a regular file",
                         opts.db.display()
                     );
-                    let keyring = keys::vault_keyring(opts)?;
-                    let ks_verifier = keys::killswitch_verifier(opts)?;
                     let store = Arc::new(SqliteStore::open(&opts.db)?);
                     store.assert_audit_chain_valid()?;
-                    let gate = StoreKillSwitchGate::open(store.clone(), ks_verifier, now)?;
-
-                    let rec = store.get_secret_record(&tenant, &vault, secret_name.as_str())?;
-                    let bound_target = verify_secret_origin_binding(
-                        &rec,
-                        &loaded_pack,
-                        loopback_override.as_deref(),
-                    )?;
-
-                    let owner = SecretOwner {
-                        tenant: &rec.meta.tenant,
-                        vault: &rec.meta.vault,
-                        name: &rec.meta.name,
-                        version: rec.meta.version,
-                    };
-                    let decrypted_bytes = keyring.decrypt(&owner, &rec.ciphertext)?;
-                    let text = std::str::from_utf8(decrypted_bytes.expose_bytes())
-                        .map_err(|_| anyhow::anyhow!("vault secret is not valid UTF-8"))?;
-                    let cred = SecretString::new(text.to_owned());
-                    drop(decrypted_bytes);
-
-                    store.append_audit(
-                        &NewAuditEvent {
-                            actor_id: format!("mcp:{}", effective.spec().principal),
-                            tenant: rec.meta.tenant.clone(),
-                            action: "mcp_session_open".into(),
-                            target: bound_target,
-                            secret_names: vec![rec.meta.name.clone()],
-                            secret_fingerprints: vec![rec.meta.fingerprint.clone()],
-                            jti: None,
-                            outcome: "ok".into(),
-                            detail: format!(
-                                "pack={} lease_id={} vault={}",
-                                loaded_pack.id, effective.spec().lease_id, rec.meta.vault
-                            ),
-                        },
-                        now,
-                    )?;
-                    (cred, Some(Box::new(gate) as Box<dyn KillSwitchGate>))
-                } else if let Some(env_name) = secret_env {
-                    let raw_secret = std::env::var(&env_name)
-                        .with_context(|| format!("environment variable {env_name} is not set"))?;
-                    let gate = if enforce_killswitch {
-                        ensure!(
-                            fs::symlink_metadata(&opts.db).is_ok_and(|m| m.is_file()),
-                            "vault database {} does not exist or is not a regular file",
-                            opts.db.display()
-                        );
-                        let ks_verifier = keys::killswitch_verifier(opts)?;
-                        let store = Arc::new(SqliteStore::open(&opts.db)?);
-                        store.assert_audit_chain_valid()?;
-                        Some(Box::new(StoreKillSwitchGate::open(store, ks_verifier, now)?)
-                            as Box<dyn KillSwitchGate>)
-                    } else {
-                        None
-                    };
-                    (SecretString::new(raw_secret), gate)
+                    Some(store)
                 } else {
-                    bail!("either --secret (vault custody) or --secret-env must be specified");
+                    None
                 };
+                let gate = if enforce_killswitch {
+                    let ks_verifier = keys::killswitch_verifier(opts)?;
+                    Some(Box::new(StoreKillSwitchGate::open(
+                        store.as_ref().expect("store opened").clone(),
+                        ks_verifier,
+                        now,
+                    )?) as Box<dyn KillSwitchGate>)
+                } else {
+                    None
+                };
+                let q_gate = if enforce_quotas {
+                    Some(Box::new(StoreQuotaGate {
+                        store: store.expect("store opened"),
+                    }) as Box<dyn QuotaGate>)
+                } else {
+                    None
+                };
+                (SecretString::new(raw_secret), gate, q_gate)
+            } else {
+                bail!("either --secret (vault custody) or --secret-env must be specified");
+            };
 
             let redactor = Redactor::from_secrets(&[&credential]);
 
@@ -528,6 +583,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                 approver: FailClosedStepUpApprover,
                 redactor: Some(redactor),
                 kill_switch,
+                quota_gate,
             };
 
             let stdin = io::stdin();

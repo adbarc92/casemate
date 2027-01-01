@@ -6,7 +6,10 @@ use bulkhead_core::{
     parse_json_no_duplicates, CanonicalHost, CanonicalPath, HostPattern, SecretString,
 };
 use bulkhead_guard::{resolve_and_validate, EgressPolicy};
-use bulkhead_packs::{is_forbidden_param_header, AuthPlacement, BodyEncoding, PackOperation};
+use bulkhead_packs::{
+    is_forbidden_param_header, is_valid_email_for_domain, AuthPlacement, BodyEncoding,
+    BodyPredicate, PackOperation,
+};
 use reqwest::header::{
     HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
 };
@@ -499,15 +502,91 @@ fn flatten_form_value(
     }
 }
 
-fn prepare_request_body(
-    op: &PackOperation,
-    args: &Value,
-) -> Result<Option<EncodedBody>, McpError> {
+fn lookup_dot_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    for seg in path.split('.') {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn check_body_predicate(val: &Value, pred: &BodyPredicate) -> Result<(), McpError> {
+    match pred {
+        BodyPredicate::IntRange { min, max } => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| McpError::OperationDenied("body integer predicate failed".into()))?;
+            if n < *min || n > *max {
+                return Err(McpError::OperationDenied(
+                    "body integer out of allowed range".into(),
+                ));
+            }
+            Ok(())
+        }
+        BodyPredicate::OneOf { values } => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| McpError::OperationDenied("body enum predicate failed".into()))?;
+            if !values.iter().any(|allowed| allowed == s) {
+                return Err(McpError::OperationDenied(
+                    "body field value not in allowlist".into(),
+                ));
+            }
+            Ok(())
+        }
+        BodyPredicate::EmailDomain { domain } => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| McpError::OperationDenied("body email predicate failed".into()))?;
+            if !is_valid_email_for_domain(s, domain) {
+                return Err(McpError::OperationDenied(
+                    "body email address does not match pinned domain".into(),
+                ));
+            }
+            Ok(())
+        }
+        BodyPredicate::MaxArrayLen { max, allow_empty } => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| McpError::OperationDenied("body array predicate failed".into()))?;
+            if (!*allow_empty && arr.is_empty()) || arr.len() > *max {
+                return Err(McpError::OperationDenied(
+                    "body array length out of allowed bounds".into(),
+                ));
+            }
+            Ok(())
+        }
+        BodyPredicate::ScalarString { max_len } => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| McpError::OperationDenied("body string predicate failed".into()))?;
+            if s.is_empty() || max_len.is_some_and(|m| s.len() > m) {
+                return Err(McpError::OperationDenied(
+                    "body string length out of allowed bounds".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_effective_body(op: &PackOperation, args: &Value) -> Result<Option<Value>, McpError> {
     let raw_body = args.get("body");
-    let effective_value = if !op.allowed_body_fields.is_empty() || !op.pinned_body.is_empty() {
+    let has_structured_constraints = !op.allowed_body_fields.is_empty()
+        || !op.pinned_body.is_empty()
+        || !op.required_body_fields.is_empty()
+        || !op.body_predicates.is_empty()
+        || op.spend_field.is_some();
+
+    let effective_value = if has_structured_constraints {
         let mut map = match raw_body {
             Some(Value::Object(m)) => m.clone(),
-            None if !op.pinned_body.is_empty() => Map::new(),
+            None if !op.pinned_body.is_empty()
+                && op.required_body_fields.is_empty()
+                && op.spend_field.is_none() =>
+            {
+                Map::new()
+            }
             _ => return Err(invalid_path()),
         };
         if !op.allowed_body_fields.is_empty() {
@@ -531,6 +610,67 @@ fn prepare_request_body(
     } else {
         raw_body.cloned()
     };
+    Ok(effective_value)
+}
+
+fn validate_effective_body(op: &PackOperation, body: Option<&Value>) -> Result<u64, McpError> {
+    let needs_body = !op.required_body_fields.is_empty()
+        || !op.body_predicates.is_empty()
+        || op.spend_field.is_some();
+    if !needs_body {
+        return Ok(0);
+    }
+    let obj = body
+        .filter(|v| v.is_object())
+        .ok_or_else(|| McpError::OperationDenied("structured request body required".into()))?;
+
+    for req_path in &op.required_body_fields {
+        match lookup_dot_path(obj, req_path) {
+            Some(v) if !v.is_null() => {}
+            _ => {
+                return Err(McpError::OperationDenied(
+                    "required body field missing".into(),
+                ));
+            }
+        }
+    }
+    for (pred_path, pred) in &op.body_predicates {
+        if let Some(val) = lookup_dot_path(obj, pred_path) {
+            check_body_predicate(val, pred)?;
+        }
+    }
+    if let Some(spend_path) = &op.spend_field {
+        let raw_units = lookup_dot_path(obj, spend_path)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                McpError::OperationDenied("missing or invalid integer spend field".into())
+            })?;
+        let div = op.spend_scale_div.unwrap_or(1);
+        if div == 0 {
+            return Err(McpError::OperationDenied("invalid spend_scale_div".into()));
+        }
+        // Round up (div_ceil) so fractional sub-cent units can never under-count spend.
+        return Ok(raw_units.div_ceil(div));
+    }
+    Ok(0)
+}
+
+/// Validates body constraints (`allowed_body_fields`, `pinned_body`, `required_body_fields`,
+/// `body_predicates`) and extracts monetary spend in cents (rounded up) if `spend_field` is set.
+pub(crate) fn validate_and_extract_spend(
+    op: &PackOperation,
+    args: &Value,
+) -> Result<u64, McpError> {
+    let effective = build_effective_body(op, args)?;
+    validate_effective_body(op, effective.as_ref())
+}
+
+fn prepare_request_body(
+    op: &PackOperation,
+    args: &Value,
+) -> Result<Option<EncodedBody>, McpError> {
+    let effective_value = build_effective_body(op, args)?;
+    let _ = validate_effective_body(op, effective_value.as_ref())?;
 
     let Some(val) = effective_value else {
         return Ok(None);

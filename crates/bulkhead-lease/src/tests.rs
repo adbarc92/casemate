@@ -12,8 +12,8 @@ fn spec() -> LeaseSpec {
         expires_at: now()+Duration::hours(1), policy_version: "v2".into(),
         contract: CustodyContract::Brokered, delegable: true, max_delegation_depth: 2,
         rules: vec![
-            OperationRule { operation:"get".into(), resources:vec!["A".into(),"B".into()], max_calls:4, step_up:false, risk_class:RiskClass::ReadOnly },
-            OperationRule { operation:"put".into(), resources:vec!["B".into()], max_calls:2, step_up:true, risk_class:RiskClass::Mutating },
+            OperationRule { operation:"get".into(), resources:vec!["A".into(),"B".into()], max_calls:4, step_up:false, risk_class:RiskClass::ReadOnly, max_calls_per_window: None, max_spend_cents: None },
+            OperationRule { operation:"put".into(), resources:vec!["B".into()], max_calls:2, step_up:true, risk_class:RiskClass::Mutating, max_calls_per_window: None, max_spend_cents: None },
         ]
     }
 }
@@ -31,6 +31,7 @@ fn params() -> AttenuationParams {
         actor_id: "worker".into(), allowed_operations: Some(vec!["get".into()]),
         allowed_resources: Some(vec!["A".into()]), max_calls_cap:Some(2),
         expires_at_cap:Some(now()+Duration::minutes(10)), delegable:true,
+        max_calls_per_window_cap: None, max_spend_cents_cap: None,
     }
 }
 
@@ -210,4 +211,102 @@ fn fallback_seals_with_integrity_and_reports_its_real_assurance() {
     assert!(!DeterministicTestApprover::new(false).verify_approval(&digest).unwrap());
     digest.canonical_text.push('!');
     assert!(!approver.verify_approval(&digest).unwrap());
+}
+
+#[test]
+fn window_quota_and_spend_cap_attenuate_monotonically_and_reject_widening() {
+    let mut s = spec();
+    s.rules[0].max_calls_per_window = Some(CallWindowQuota {
+        limit: 15,
+        window_secs: 86_400,
+    });
+    s.rules[0].max_spend_cents = Some(5_000);
+    let root = issue(s);
+
+    let narrowed = root
+        .attenuate(
+            &key(2),
+            &key(3).verifying_key(),
+            AttenuationParams {
+                actor_id: "subagent".into(),
+                allowed_operations: Some(vec!["get".into()]),
+                allowed_resources: Some(vec!["A".into()]),
+                max_calls_cap: Some(3),
+                expires_at_cap: None,
+                delegable: true,
+                max_calls_per_window_cap: Some(CallWindowQuota {
+                    limit: 10,
+                    window_secs: 86_400,
+                }),
+                max_spend_cents_cap: Some(2_500),
+            },
+        )
+        .unwrap();
+    let eff = verify(&narrowed).unwrap();
+    assert_eq!(
+        eff.spec().rule("get").unwrap().max_calls_per_window,
+        Some(CallWindowQuota {
+            limit: 10,
+            window_secs: 86_400,
+        })
+    );
+    assert_eq!(eff.spec().rule("get").unwrap().max_spend_cents, Some(2_500));
+
+    // Widening window limit (11 > 10) must fail.
+    assert!(matches!(
+        narrowed.attenuate(
+            &key(3),
+            &key(4).verifying_key(),
+            AttenuationParams {
+                actor_id: "widener".into(),
+                max_calls_per_window_cap: Some(CallWindowQuota {
+                    limit: 11,
+                    window_secs: 86_400,
+                }),
+                ..Default::default()
+            }
+        ),
+        Err(LeaseError::Widening("max_calls_per_window"))
+    ));
+
+    // Shortening window duration (3600 < 86400) increases allowed rate -> must fail.
+    assert!(matches!(
+        narrowed.attenuate(
+            &key(3),
+            &key(4).verifying_key(),
+            AttenuationParams {
+                actor_id: "widener".into(),
+                max_calls_per_window_cap: Some(CallWindowQuota {
+                    limit: 5,
+                    window_secs: 3_600,
+                }),
+                ..Default::default()
+            }
+        ),
+        Err(LeaseError::Widening("max_calls_per_window"))
+    ));
+
+    // Widening spend cap (2501 > 2500) must fail.
+    assert!(matches!(
+        narrowed.attenuate(
+            &key(3),
+            &key(4).verifying_key(),
+            AttenuationParams {
+                actor_id: "widener".into(),
+                max_spend_cents_cap: Some(2_501),
+                ..Default::default()
+            }
+        ),
+        Err(LeaseError::Widening("max_spend_cents"))
+    ));
+
+    let mut bad = spec();
+    bad.rules[0].max_spend_cents = Some(0);
+    assert!(SignedLease::issue_root(bad, &key(1), &key(2).verifying_key()).is_err());
+    let mut bad_w = spec();
+    bad_w.rules[0].max_calls_per_window = Some(CallWindowQuota {
+        limit: 0,
+        window_secs: 60,
+    });
+    assert!(SignedLease::issue_root(bad_w, &key(1), &key(2).verifying_key()).is_err());
 }

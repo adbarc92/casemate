@@ -404,3 +404,189 @@ fn competing_connections_claim_each_jti_once_and_append_without_forks() {
         TICKETS
     );
 }
+
+#[test]
+fn durable_lease_quota_persists_across_reopen_enforces_rolling_window_and_spend_ceiling() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("quota.db");
+    let t0 = now();
+
+    {
+        let db = SqliteStore::open(&path).unwrap();
+        // Rolling window: 2 calls per 3600s, lifetime max 4 calls, cumulative max 500 cents.
+        let u1 = db
+            .claim_lease_quota(&LeaseQuotaClaim {
+                lease_id: "lease-mail-1",
+                operation: "email.send",
+                resource: "domain:mail.example.com",
+                max_calls: 4,
+                window: Some((2, 3_600)),
+                max_spend_cents: Some(500),
+                spend_cents: 200,
+                now: t0,
+            })
+            .unwrap();
+        assert_eq!(u1.lifetime_calls, 1);
+        assert_eq!(u1.window_calls, Some(1));
+        assert_eq!(u1.lifetime_spend_cents, 200);
+    }
+
+    // Simulate process respawn by reopening SQLite from disk: prior usage MUST persist.
+    let db = SqliteStore::open(&path).unwrap();
+    let u2 = db
+        .claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "lease-mail-1",
+            operation: "email.send",
+            resource: "domain:mail.example.com",
+            max_calls: 4,
+            window: Some((2, 3_600)),
+            max_spend_cents: Some(500),
+            spend_cents: 200,
+            now: t0 + chrono::Duration::seconds(10),
+        })
+        .unwrap();
+    assert_eq!(u2.lifetime_calls, 2);
+    assert_eq!(u2.window_calls, Some(2));
+    assert_eq!(u2.lifetime_spend_cents, 400);
+
+    // 3rd call inside the 3600s rolling window MUST be rejected (even with backward clock skew!).
+    for probe_time in [
+        t0 + chrono::Duration::seconds(20),
+        t0 - chrono::Duration::seconds(60),
+    ] {
+        assert!(matches!(
+            db.claim_lease_quota(&LeaseQuotaClaim {
+                lease_id: "lease-mail-1",
+                operation: "email.send",
+                resource: "domain:mail.example.com",
+                max_calls: 4,
+                window: Some((2, 3_600)),
+                max_spend_cents: Some(500),
+                spend_cents: 50,
+                now: probe_time,
+            }),
+            Err(BulkheadError::QuotaExceeded(_))
+        ));
+    }
+
+    // After 3600s elapses, rolling window frees up, but cumulative spend ceiling (500c) still blocks 101c!
+    let t_after = t0 + chrono::Duration::seconds(3_601);
+    assert!(matches!(
+        db.claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "lease-mail-1",
+            operation: "email.send",
+            resource: "domain:mail.example.com",
+            max_calls: 4,
+            window: Some((2, 3_600)),
+            max_spend_cents: Some(500),
+            spend_cents: 101,
+            now: t_after,
+        }),
+        Err(BulkheadError::QuotaExceeded(_))
+    ));
+
+    // Exact remaining 100c succeeds (total 500c, lifetime 3/4).
+    let u3 = db
+        .claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "lease-mail-1",
+            operation: "email.send",
+            resource: "domain:mail.example.com",
+            max_calls: 4,
+            window: Some((2, 3_600)),
+            max_spend_cents: Some(500),
+            spend_cents: 100,
+            now: t_after,
+        })
+        .unwrap();
+    assert_eq!(u3.lifetime_calls, 3);
+    assert_eq!(u3.lifetime_spend_cents, 500);
+
+    // At t0+3602s, event #2 (at t0+10s) and event #3 (at t0+3601s) are BOTH still inside the
+    // 3600s rolling window -> must stay blocked!
+    assert!(matches!(
+        db.claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "lease-mail-1",
+            operation: "email.send",
+            resource: "domain:mail.example.com",
+            max_calls: 4,
+            window: Some((2, 3_600)),
+            max_spend_cents: Some(500),
+            spend_cents: 0,
+            now: t0 + chrono::Duration::seconds(3_602),
+        }),
+        Err(BulkheadError::QuotaExceeded(_))
+    ));
+
+    // Once event #2 ages out at t0+3611s, 4th call with 0 spend succeeds (lifetime 4/4),
+    // and 5th call fails lifetime max_calls!
+    db.claim_lease_quota(&LeaseQuotaClaim {
+        lease_id: "lease-mail-1",
+        operation: "email.send",
+        resource: "domain:mail.example.com",
+        max_calls: 4,
+        window: Some((2, 3_600)),
+        max_spend_cents: Some(500),
+        spend_cents: 0,
+        now: t0 + chrono::Duration::seconds(3_611),
+    })
+    .unwrap();
+    assert!(matches!(
+        db.claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "lease-mail-1",
+            operation: "email.send",
+            resource: "domain:mail.example.com",
+            max_calls: 4,
+            window: Some((10, 3_600)),
+            max_spend_cents: Some(1_000),
+            spend_cents: 0,
+            now: t_after + chrono::Duration::seconds(7_200),
+        }),
+        Err(BulkheadError::QuotaExceeded(_))
+    ));
+}
+
+#[test]
+fn competing_connections_enforce_exact_durable_quota_without_overadmission() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+    const THREADS: usize = 16;
+    const LIMIT: u32 = 5;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("quota_race.db");
+    let stores: Vec<_> = (0..4)
+        .map(|_| Arc::new(SqliteStore::open(&path).unwrap()))
+        .collect();
+    let start = Arc::new(Barrier::new(THREADS));
+    let allowed = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for idx in 0..THREADS {
+        let db = Arc::clone(&stores[idx % stores.len()]);
+        let b = Arc::clone(&start);
+        let a = Arc::clone(&allowed);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            match db.claim_lease_quota(&LeaseQuotaClaim {
+                lease_id: "race-lease",
+                operation: "ads.create",
+                resource: "ad-account:123",
+                max_calls: 100,
+                window: Some((LIMIT, 86_400)),
+                max_spend_cents: Some(10_000),
+                spend_cents: 1_000,
+                now: now(),
+            }) {
+                Ok(_) => {
+                    a.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(BulkheadError::QuotaExceeded(_)) => {}
+                Err(err) => panic!("unexpected quota error: {err}"),
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(allowed.load(Ordering::SeqCst), LIMIT as usize);
+}
