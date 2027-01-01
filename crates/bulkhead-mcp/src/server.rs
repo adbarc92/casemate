@@ -226,7 +226,7 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
                 rule.max_spend_cents,
             )
         };
-        let auth = self.evaluator.authorize(name,resource,now)?;
+        let auth = self.evaluator.check_policy(name, resource, now)?;
         let decision = if op.step_up || matches!(auth,AuthDecision::RequireStepUp{..}) {
             // Mirror LeaseEvaluator::authorize. Only signed policy fields and
             // the exact resource it accepted may appear in approval text.
@@ -262,6 +262,8 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
                 now,
             })?;
         }
+        // Commit local budget only after step-up and durable quota reservation succeed.
+        let _ = self.evaluator.authorize(name, resource, now)?;
         let raw = self.executor.execute(op,resource,&args)
             .map_err(|_|McpError::OperationDenied("execution failed".into()))?;
         let projected = project_response_json(&raw,&op.response_projection,op.deny_capability_urls,self.redactor.as_ref())?;

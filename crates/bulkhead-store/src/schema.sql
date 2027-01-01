@@ -63,10 +63,10 @@ CREATE TABLE IF NOT EXISTS lease_usage_events (
     operation TEXT NOT NULL,
     resource TEXT NOT NULL,
     spend_cents INTEGER NOT NULL,
-    used_at_unix INTEGER NOT NULL
+    used_at_ms INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS consumed_jti_expiry ON consumed_jti(expires_at);
 CREATE INDEX IF NOT EXISTS tokens_by_tenant ON tokens(tenant, token_id);
 CREATE INDEX IF NOT EXISTS audit_by_tenant ON audit_log(tenant, id);
-CREATE INDEX IF NOT EXISTS lease_usage_by_lease_op ON lease_usage_events(lease_id, operation, used_at_unix);
+CREATE INDEX IF NOT EXISTS lease_usage_by_lease_op ON lease_usage_events(lease_id, operation, used_at_ms);

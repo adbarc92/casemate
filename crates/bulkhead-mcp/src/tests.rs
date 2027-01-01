@@ -486,4 +486,25 @@ max = 50000000
     let over: Value = serde_json::from_str(&srv.handle_jsonrpc_line(&valid_call.to_string(), now).unwrap()).unwrap();
     assert_eq!(over["error"]["code"], -32004);
     assert_eq!(srv.executor.0.get(), 1);
+
+    // Rejected durable quota claim MUST NOT consume local call budget: a subsequent smaller call
+    // (200 cents; 251 + 200 = 451 <= 500) succeeds in the SAME running McpServer process!
+    let smaller_call = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "campaign.create",
+            "arguments": {
+                "resource": "ad-account:1",
+                "body": {
+                    "from": "ops@mail.example.com",
+                    "status": "PAUSED",
+                    "budget": { "amount_micros": 2000000 }
+                }
+            }
+        }
+    });
+    let ok2: Value = serde_json::from_str(&srv.handle_jsonrpc_line(&smaller_call.to_string(), now).unwrap()).unwrap();
+    assert_eq!(ok2["result"]["isError"], false);
+    assert_eq!(spent.load(Ordering::SeqCst), 451);
+    assert_eq!(srv.executor.0.get(), 2);
 }

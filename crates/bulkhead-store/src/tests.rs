@@ -590,3 +590,87 @@ fn competing_connections_enforce_exact_durable_quota_without_overadmission() {
     }
     assert_eq!(allowed.load(Ordering::SeqCst), LIMIT as usize);
 }
+
+#[test]
+fn rolling_window_enforces_millisecond_precision_and_monotonic_clock_high_water_mark() {
+    let db = SqliteStore::open_in_memory().unwrap();
+
+    // 1. Subsecond precision: 1 call per 1s at T+999ms MUST block a retry at T+1001ms (2ms later),
+    //    and admit only once >=1000ms has elapsed (T+1999ms).
+    let base = DateTime::from_timestamp(1_800_000_000, 999_000_000).unwrap();
+    db.claim_lease_quota(&LeaseQuotaClaim {
+        lease_id: "subsec-lease",
+        operation: "op.fast",
+        resource: "res:1",
+        max_calls: 10,
+        window: Some((1, 1)),
+        max_spend_cents: None,
+        spend_cents: 0,
+        now: base,
+    })
+    .unwrap();
+    assert!(matches!(
+        db.claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "subsec-lease",
+            operation: "op.fast",
+            resource: "res:1",
+            max_calls: 10,
+            window: Some((1, 1)),
+            max_spend_cents: None,
+            spend_cents: 0,
+            now: base + chrono::Duration::milliseconds(2),
+        }),
+        Err(BulkheadError::QuotaExceeded(_))
+    ));
+    db.claim_lease_quota(&LeaseQuotaClaim {
+        lease_id: "subsec-lease",
+        operation: "op.fast",
+        resource: "res:1",
+        max_calls: 10,
+        window: Some((1, 1)),
+        max_spend_cents: None,
+        spend_cents: 0,
+        now: base + chrono::Duration::milliseconds(1_000),
+    })
+    .unwrap();
+
+    // 2. Backward clock jump: 2 calls per 60s. Claim #1 at T, Claim #2 at T-120s (wall clock regressed),
+    //    then clock returns to T -> Claim #3 MUST still be blocked because Claim #2 was stamped at the
+    //    monotonic high-water mark T, not T-120s!
+    let t = now();
+    db.claim_lease_quota(&LeaseQuotaClaim {
+        lease_id: "clock-lease",
+        operation: "email.send",
+        resource: "domain:mail.example.com",
+        max_calls: 10,
+        window: Some((2, 60)),
+        max_spend_cents: None,
+        spend_cents: 0,
+        now: t,
+    })
+    .unwrap();
+    db.claim_lease_quota(&LeaseQuotaClaim {
+        lease_id: "clock-lease",
+        operation: "email.send",
+        resource: "domain:mail.example.com",
+        max_calls: 10,
+        window: Some((2, 60)),
+        max_spend_cents: None,
+        spend_cents: 0,
+        now: t - chrono::Duration::seconds(120),
+    })
+    .unwrap();
+    assert!(matches!(
+        db.claim_lease_quota(&LeaseQuotaClaim {
+            lease_id: "clock-lease",
+            operation: "email.send",
+            resource: "domain:mail.example.com",
+            max_calls: 10,
+            window: Some((2, 60)),
+            max_spend_cents: None,
+            spend_cents: 0,
+            now: t,
+        }),
+        Err(BulkheadError::QuotaExceeded(_))
+    ));
+}

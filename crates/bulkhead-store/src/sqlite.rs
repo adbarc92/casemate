@@ -460,23 +460,26 @@ impl SqliteStore {
             }
         }
 
-        let now_unix = claim.now.timestamp();
+        let now_ms = claim.now.timestamp_millis();
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
 
-        let (total_calls_i64, total_spend_i64): (i64, i64) = tx
+        let (total_calls_i64, total_spend_i64, max_used_ms): (i64, i64, Option<i64>) = tx
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(spend_cents), 0)
+                "SELECT COUNT(*), COALESCE(SUM(spend_cents), 0), MAX(used_at_ms)
                  FROM lease_usage_events
                  WHERE lease_id = ?1 AND operation = ?2",
                 params![claim.lease_id, claim.operation],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(storage_error)?;
         let total_calls = u64::try_from(total_calls_i64).map_err(storage_error)?;
         let total_spend = u64::try_from(total_spend_i64).map_err(storage_error)?;
+        // Monotonic per-(lease_id, operation) millisecond high-water mark so backward wall-clock
+        // adjustments can never age recorded claims out of the rolling window prematurely.
+        let effective_now_ms = max_used_ms.map_or(now_ms, |m| now_ms.max(m));
 
         if total_calls >= u64::from(claim.max_calls) {
             return Err(BulkheadError::QuotaExceeded(format!(
@@ -486,13 +489,13 @@ impl SqliteStore {
         }
 
         let window_calls_after = if let Some((win_limit, win_secs)) = claim.window {
-            let win_secs_i64 = i64::try_from(win_secs).unwrap_or(i64::MAX);
-            let cutoff = now_unix.saturating_sub(win_secs_i64);
+            let win_ms = i64::try_from(win_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let cutoff_ms = effective_now_ms.saturating_sub(win_ms);
             let win_count_i64: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM lease_usage_events
-                     WHERE lease_id = ?1 AND operation = ?2 AND used_at_unix > ?3",
-                    params![claim.lease_id, claim.operation, cutoff],
+                     WHERE lease_id = ?1 AND operation = ?2 AND used_at_ms > ?3",
+                    params![claim.lease_id, claim.operation, cutoff_ms],
                     |row| row.get(0),
                 )
                 .map_err(storage_error)?;
@@ -526,14 +529,14 @@ impl SqliteStore {
         }
 
         tx.execute(
-            "INSERT INTO lease_usage_events (lease_id, operation, resource, spend_cents, used_at_unix)
+            "INSERT INTO lease_usage_events (lease_id, operation, resource, spend_cents, used_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 claim.lease_id,
                 claim.operation,
                 claim.resource,
                 claim.spend_cents as i64,
-                now_unix,
+                effective_now_ms,
             ],
         )
         .map_err(storage_error)?;

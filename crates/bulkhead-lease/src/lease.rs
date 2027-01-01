@@ -457,8 +457,10 @@ impl LeaseEvaluator {
         &self.effective
     }
 
-    pub fn authorize(
-        &mut self,
+    /// Evaluates lease time bounds, operation/resource allowlist, remaining local budget, and
+    /// step-up requirement without decrementing the local budget.
+    pub fn check_policy(
+        &self,
         operation: &str,
         resource: &str,
         now: DateTime<Utc>,
@@ -481,13 +483,11 @@ impl LeaseEvaluator {
         }
         let rem = self
             .remaining
-            .get_mut(operation)
+            .get(operation)
             .ok_or(LeaseError::Denied)?;
         if *rem == 0 {
             return Err(LeaseError::BudgetExhausted);
         }
-        *rem -= 1;
-
         if rule.step_up {
             let digest = encoding::sha256(&encoding::canonical(&json!({
                 "lease_id": self.effective.spec.lease_id,
@@ -501,6 +501,21 @@ impl LeaseEvaluator {
         } else {
             Ok(AuthDecision::Allow)
         }
+    }
+
+    pub fn authorize(
+        &mut self,
+        operation: &str,
+        resource: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AuthDecision, LeaseError> {
+        let decision = self.check_policy(operation, resource, now)?;
+        let rem = self
+            .remaining
+            .get_mut(operation)
+            .ok_or(LeaseError::Denied)?;
+        *rem -= 1;
+        Ok(decision)
     }
 }
 
