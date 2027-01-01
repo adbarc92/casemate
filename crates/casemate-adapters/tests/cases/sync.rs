@@ -101,9 +101,9 @@ async fn pages_patch_and_failed_response() {
 #[tokio::test]
 async fn worker_one_put_per_key_and_partial_failure() {
     let mut mock = Mock::start(vec![
-        "ok".into_response(),
-        "ok".into_response(),
-        "ok".into_response(),
+        r#"{"success":true}"#.into_response(),
+        r#"{"success":true}"#.into_response(),
+        r#"{"success":true}"#.into_response(),
         (StatusCode::BAD_REQUEST, LEAK).into_response(),
     ])
     .await;
@@ -231,4 +231,30 @@ async fn dry_runs_validate_and_dispatch_without_http() {
             .is_err());
     }
     assert!(mock.calls.is_empty());
+}
+
+#[tokio::test]
+async fn sync_rejects_non_json_or_compressed_200_responses() {
+    let mock = Mock::start(vec![
+        "not-json".into_response(),
+        (
+            StatusCode::OK,
+            [("content-encoding", "gzip")],
+            r#"{"success":true}"#,
+        )
+            .into_response(),
+    ])
+    .await;
+    let cfg = mock.sync_config();
+    let non_json = sync_cloudflare_pages("my-site", "preview", &resolved(), false, &cfg)
+        .await
+        .unwrap();
+    assert!(!non_json.ok);
+    assert_eq!(non_json.status_code, Some(200));
+    assert_eq!(non_json.message, "not-json");
+
+    let compressed = sync_cloudflare_pages("my-site", "preview", &resolved(), false, &cfg)
+        .await
+        .unwrap_err();
+    assert!(compressed.to_string().contains("compressed"));
 }

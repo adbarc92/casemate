@@ -13,10 +13,10 @@ use std::sync::Mutex;
 use zeroize::Zeroize;
 
 const REFRESH_SKEW_SECS: i64 = 60;
-const MIN_EXPIRES_IN_SECS: i64 = 60;
 const MAX_EXPIRES_IN_SECS: i64 = 86_400;
 const DEFAULT_EXPIRES_IN_SECS: i64 = 3600;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_HISTORICAL_REDACTION_SECRETS: usize = 16;
 
 /// Encrypted JSON payload stored inside a write-only Casemate vault secret for OAuth2 refresh.
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,7 +105,9 @@ fn validate_rfc8707_resource(raw: &str) -> Result<(), McpError> {
 
 impl OAuth2TokenRecord {
     pub fn from_secret_json(secret: &SecretString) -> Result<Self, McpError> {
-        let parsed: Self = serde_json::from_str(secret.expose())
+        let value = parse_json_no_duplicates(secret.expose())
+            .map_err(|_| McpError::InvalidRequest("invalid OAuth2 vault secret JSON".into()))?;
+        let parsed: Self = serde_json::from_value(value)
             .map_err(|_| McpError::InvalidRequest("invalid OAuth2 vault secret JSON".into()))?;
         parsed.validate()?;
         Ok(parsed)
@@ -180,11 +182,52 @@ impl OAuth2TokenRecord {
 /// Callback invoked whenever an OAuth2 refresh updates `access_token` or rotates `refresh_token`.
 pub type OAuth2PersistFn = Box<dyn Fn(&SecretString) -> Result<(), McpError> + Send + Sync>;
 
+/// Callback invoked under the refresh lock to reload the authoritative vault record when another
+/// process may have rotated the OAuth2 credentials concurrently.
+pub type OAuth2ReloadFn =
+    Box<dyn Fn() -> Result<Option<OAuth2TokenRecord>, McpError> + Send + Sync>;
+
+/// Optional cross-process lock factory coordinating refreshes across multiple broker processes.
+pub type OAuth2LockGuard = Box<dyn Send>;
+pub type OAuth2LockFn = Box<dyn Fn() -> Result<OAuth2LockGuard, McpError> + Send + Sync>;
+
 struct OAuth2State {
     record: OAuth2TokenRecord,
     /// True when the token endpoint rotated/minted a newer record that has not yet been
     /// durably persisted to the vault; prevents discarding a rotated single-use refresh token.
     pending_persist: bool,
+    /// Recently rotated access/refresh tokens retained strictly for response redaction.
+    historical_secrets: Vec<SecretString>,
+}
+
+impl OAuth2State {
+    fn remember_secret(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        if self.historical_secrets.iter().any(|s| s.expose() == value) {
+            return;
+        }
+        if self.historical_secrets.len() >= MAX_HISTORICAL_REDACTION_SECRETS {
+            self.historical_secrets.remove(0);
+        }
+        self.historical_secrets
+            .push(SecretString::new(value.to_owned()));
+    }
+
+    fn adopt_record(&mut self, next: OAuth2TokenRecord) {
+        let prev_rt = self.record.refresh_token.clone();
+        let prev_at = self.record.access_token.clone();
+        let prev_cs = self.record.client_secret.clone();
+        self.remember_secret(&prev_rt);
+        if let Some(at) = prev_at.as_deref() {
+            self.remember_secret(at);
+        }
+        if let Some(cs) = prev_cs.as_deref() {
+            self.remember_secret(cs);
+        }
+        self.record = next;
+    }
 }
 
 pub struct OAuth2CredentialManager {
@@ -193,6 +236,8 @@ pub struct OAuth2CredentialManager {
     allow_loopback: bool,
     timeout_secs: u64,
     persist: Option<OAuth2PersistFn>,
+    reload: Option<OAuth2ReloadFn>,
+    cross_process_lock: Option<OAuth2LockFn>,
 }
 
 impl OAuth2CredentialManager {
@@ -207,20 +252,34 @@ impl OAuth2CredentialManager {
             state: Mutex::new(OAuth2State {
                 record,
                 pending_persist: false,
+                historical_secrets: Vec::new(),
             }),
             refresh_lock: tokio::sync::Mutex::new(()),
             allow_loopback,
             timeout_secs: 20,
             persist,
+            reload: None,
+            cross_process_lock: None,
         })
     }
 
-    /// Snapshot all currently sensitive OAuth2 strings for response redaction.
+    /// Attach optional vault reload and cross-process lock callbacks for multi-process coordination.
+    pub fn with_coordination(
+        mut self,
+        reload: Option<OAuth2ReloadFn>,
+        cross_process_lock: Option<OAuth2LockFn>,
+    ) -> Self {
+        self.reload = reload;
+        self.cross_process_lock = cross_process_lock;
+        self
+    }
+
+    /// Snapshot all currently sensitive and recently rotated OAuth2 strings for response redaction.
     pub fn redaction_secrets(&self) -> Vec<SecretString> {
         let Ok(guard) = self.state.lock() else {
             return Vec::new();
         };
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(3 + guard.historical_secrets.len());
         out.push(SecretString::new(guard.record.refresh_token.clone()));
         if let Some(cs) = &guard.record.client_secret {
             if !cs.is_empty() {
@@ -230,6 +289,11 @@ impl OAuth2CredentialManager {
         if let Some(at) = &guard.record.access_token {
             if !at.is_empty() {
                 out.push(SecretString::new(at.clone()));
+            }
+        }
+        for prev in &guard.historical_secrets {
+            if !prev.is_empty() {
+                out.push(prev.clone_secret());
             }
         }
         out
@@ -245,8 +309,23 @@ impl OAuth2CredentialManager {
         Ok(())
     }
 
-    /// Return a valid access token, coordinating concurrent callers so only one refresh runs at a
-    /// time and preserving rotated single-use refresh tokens across transient persistence failures.
+    fn is_token_fresh(record: &OAuth2TokenRecord, now: DateTime<Utc>) -> Option<SecretString> {
+        let (Some(token), Some(exp)) = (&record.access_token, record.expires_at) else {
+            return None;
+        };
+        if !token.is_empty()
+            && is_valid_oauth_token_header_value(token)
+            && exp > now + Duration::seconds(REFRESH_SKEW_SECS)
+        {
+            Some(SecretString::new(token.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Return a valid access token, coordinating concurrent callers (and processes when configured)
+    /// so only one refresh runs at a time, reloading newer vault rotations cleanly, and preserving
+    /// rotated single-use refresh tokens across transient persistence failures.
     pub async fn access_token(&self, now: DateTime<Utc>) -> Result<SecretString, McpError> {
         // Fast path: non-expired cached access token with no pending persistence retry.
         {
@@ -255,19 +334,21 @@ impl OAuth2CredentialManager {
                 .lock()
                 .map_err(|_| McpError::OperationDenied("oauth2 mutex poisoned".into()))?;
             if !guard.pending_persist {
-                if let (Some(token), Some(exp)) = (&guard.record.access_token, guard.record.expires_at)
-                {
-                    if !token.is_empty() && exp > now + Duration::seconds(REFRESH_SKEW_SECS) {
-                        return Ok(SecretString::new(token.clone()));
-                    }
+                if let Some(tok) = Self::is_token_fresh(&guard.record, now) {
+                    return Ok(tok);
                 }
             }
         }
 
         // Serialize refreshes so concurrent callers never submit the same single-use refresh token.
         let _refresh_guard = self.refresh_lock.lock().await;
+        let _proc_lock = match &self.cross_process_lock {
+            Some(lock_fn) => Some(lock_fn()?),
+            None => None,
+        };
 
-        // Re-check under refresh_lock: flush any pending rotated record first, then reuse cached token if valid.
+        // Re-check under locks: flush any pending rotated record first, then reload from vault
+        // if another process rotated the credentials concurrently, then reuse cached token if valid.
         let snapshot = {
             let (pending, rec_copy) = {
                 let guard = self
@@ -277,21 +358,50 @@ impl OAuth2CredentialManager {
                 (guard.pending_persist, guard.record.clone())
             };
             if pending {
-                self.persist_record(&rec_copy)?;
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| McpError::OperationDenied("oauth2 mutex poisoned".into()))?;
-                guard.pending_persist = false;
+                match self.persist_record(&rec_copy) {
+                    Ok(()) => {
+                        let mut guard = self
+                            .state
+                            .lock()
+                            .map_err(|_| McpError::OperationDenied("oauth2 mutex poisoned".into()))?;
+                        guard.pending_persist = false;
+                    }
+                    Err(persist_err) => {
+                        // If another process concurrently advanced the vault record, adopt it
+                        // instead of staying wedged on a stale expected version.
+                        if let Some(reload) = &self.reload {
+                            if let Ok(Some(reloaded)) = reload() {
+                                let mut guard = self.state.lock().map_err(|_| {
+                                    McpError::OperationDenied("oauth2 mutex poisoned".into())
+                                })?;
+                                guard.adopt_record(reloaded);
+                                guard.pending_persist = false;
+                                if let Some(tok) = Self::is_token_fresh(&guard.record, now) {
+                                    return Ok(tok);
+                                }
+                            } else {
+                                return Err(persist_err);
+                            }
+                        } else {
+                            return Err(persist_err);
+                        }
+                    }
+                }
+            } else if let Some(reload) = &self.reload {
+                if let Some(reloaded) = reload()? {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .map_err(|_| McpError::OperationDenied("oauth2 mutex poisoned".into()))?;
+                    guard.adopt_record(reloaded);
+                }
             }
             let guard = self
                 .state
                 .lock()
                 .map_err(|_| McpError::OperationDenied("oauth2 mutex poisoned".into()))?;
-            if let (Some(token), Some(exp)) = (&guard.record.access_token, guard.record.expires_at) {
-                if !token.is_empty() && exp > now + Duration::seconds(REFRESH_SKEW_SECS) {
-                    return Ok(SecretString::new(token.clone()));
-                }
+            if let Some(tok) = Self::is_token_fresh(&guard.record, now) {
+                return Ok(tok);
             }
             guard.record.clone()
         };
@@ -392,16 +502,25 @@ impl OAuth2CredentialManager {
         let new_access = parsed
             .get("access_token")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .filter(|s| is_valid_oauth_token_header_value(s))
             .ok_or_else(|| {
                 McpError::OperationDenied("oauth2 response missing valid access_token".into())
             })?
             .to_owned();
-        let expires_in = parsed
-            .get("expires_in")
-            .and_then(Value::as_i64)
-            .unwrap_or(DEFAULT_EXPIRES_IN_SECS)
-            .clamp(MIN_EXPIRES_IN_SECS, MAX_EXPIRES_IN_SECS);
+        let expires_in = match parsed.get("expires_in") {
+            None | Some(Value::Null) => DEFAULT_EXPIRES_IN_SECS,
+            Some(v) => {
+                let raw = v.as_i64().ok_or_else(|| {
+                    McpError::OperationDenied("oauth2 response has invalid expires_in".into())
+                })?;
+                if raw <= 0 {
+                    return Err(McpError::OperationDenied(
+                        "oauth2 response has non-positive expires_in".into(),
+                    ));
+                }
+                raw.min(MAX_EXPIRES_IN_SECS)
+            }
+        };
         let new_refresh = parsed
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -422,7 +541,7 @@ impl OAuth2CredentialManager {
                 .state
                 .lock()
                 .map_err(|_| McpError::OperationDenied("oauth2 mutex poisoned".into()))?;
-            guard.record = updated.clone();
+            guard.adopt_record(updated.clone());
             guard.pending_persist = self.persist.is_some();
         }
 
@@ -438,6 +557,12 @@ impl OAuth2CredentialManager {
 
         Ok(SecretString::new(new_access))
     }
+}
+
+/// Validates that an OAuth2 access token contains only visible ASCII bytes (RFC 6750 / HTTP header safe),
+/// preventing whitespace or non-ASCII characters from poisoning cached credentials.
+fn is_valid_oauth_token_header_value(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
 }
 
 #[cfg(test)]

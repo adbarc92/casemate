@@ -226,6 +226,7 @@ impl Redactor {
             saw_input: false,
             failed_marker_emitted: false,
             suppress_generic_tail: None,
+            redacted_prefix_len: 0,
         }
     }
 
@@ -254,8 +255,13 @@ pub struct StreamRedactor<'a> {
     failed_marker_emitted: bool,
     /// Active when a greedy generic token exceeded `max_carry` and was already flushed as
     /// `[REDACTED]`: stores whether `-`/`_` continue the token (`true` for `AIza...`, `false`
-    /// for `[A-Za-z0-9]` tokens) so remaining tail bytes are dropped without leaking or OOM.
+    /// for `[A-Za-z0-9]` tokens) so remaining tail bytes are dropped without leaking or OOM,
+    /// while still sliding the last `keep` bytes into `carry` for overlap detection.
     suppress_generic_tail: Option<bool>,
+    /// Length of the prefix of `self.carry` that has already been represented by an emitted
+    /// `[REDACTED]` marker during a forced `max_carry` flush. Retained solely so secrets that
+    /// overlap the tail of a forced flush are still matched and folded into that single marker.
+    redacted_prefix_len: usize,
 }
 
 impl fmt::Debug for StreamRedactor<'_> {
@@ -267,34 +273,89 @@ impl fmt::Debug for StreamRedactor<'_> {
     }
 }
 
-/// Widens a byte span `[s, e)` to UTF-8 character boundaries when slicing UTF-8 data,
-/// avoiding orphaned continuation bytes (`0b10xx_xxxx`) in streaming output.
-fn widen_utf8_byte_span(bytes: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
-    while s > 0 && (bytes[s] & 0b1100_0000) == 0b1000_0000 {
-        s -= 1;
+/// Returns the expected byte width of a valid UTF-8 leading byte (2..=4), or None.
+#[inline]
+fn utf8_lead_width(b: u8) -> Option<usize> {
+    match b {
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
     }
-    while e < bytes.len() && (bytes[e] & 0b1100_0000) == 0b1000_0000 {
-        e += 1;
+}
+
+/// Widens a byte span `[s, e)` only across validated UTF-8 code points that straddle `s` or `e`,
+/// never consuming unrelated malformed continuation bytes (e.g. `abcd\x80`).
+fn widen_utf8_byte_span(bytes: &[u8], mut s: usize, mut e: usize) -> (usize, usize) {
+    if s > 0 && s < bytes.len() && (bytes[s] & 0b1100_0000) == 0b1000_0000 {
+        for back in 1..=3usize {
+            if s < back {
+                break;
+            }
+            let cand = s - back;
+            if let Some(width) = utf8_lead_width(bytes[cand]) {
+                let end = cand + width;
+                if end > s && end <= bytes.len() && std::str::from_utf8(&bytes[cand..end]).is_ok() {
+                    s = cand;
+                }
+                break;
+            }
+            if (bytes[cand] & 0b1100_0000) != 0b1000_0000 {
+                break;
+            }
+        }
+    }
+    if e > s && e < bytes.len() && (bytes[e] & 0b1100_0000) == 0b1000_0000 {
+        for back in 1..=3usize {
+            if e < back {
+                break;
+            }
+            let cand = e - back;
+            if cand < s {
+                break;
+            }
+            if let Some(width) = utf8_lead_width(bytes[cand]) {
+                let end = cand + width;
+                if end > e && end <= bytes.len() && std::str::from_utf8(&bytes[cand..end]).is_ok() {
+                    e = end;
+                }
+                break;
+            }
+            if (bytes[cand] & 0b1100_0000) != 0b1000_0000 {
+                break;
+            }
+        }
     }
     (s, e)
 }
 
-/// Moves `cut` backward past at most 3 UTF-8 continuation bytes so valid multi-byte UTF-8
-/// code points are never split across flushed stream chunks, while malformed non-UTF-8 runs
-/// of `0x80..=0xBF` cannot force `cut == 0` and bypass `max_carry`.
+/// Moves `cut` backward past UTF-8 continuation bytes ONLY when they belong to a valid
+/// multi-byte UTF-8 lead byte (`0xC2..=0xF4`) whose character width straddles `orig_cut`.
+/// Orphan/malformed continuation bytes (e.g. `abcd\x80`) never pull `cut` backward into
+/// preceding ASCII matches or allow non-UTF-8 runs to force `cut == 0`.
 fn floor_utf8_cut(bytes: &[u8], orig_cut: usize) -> usize {
-    if orig_cut >= bytes.len() {
-        return bytes.len();
+    if orig_cut == 0 || orig_cut >= bytes.len() {
+        return orig_cut.min(bytes.len());
     }
-    let mut cut = orig_cut;
-    let floor = orig_cut.saturating_sub(3);
-    while cut > floor && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
-        cut -= 1;
-    }
-    if (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+    if (bytes[orig_cut] & 0b1100_0000) != 0b1000_0000 {
         return orig_cut;
     }
-    cut
+    for back in 1..=3usize {
+        if orig_cut < back {
+            break;
+        }
+        let cand = orig_cut - back;
+        if let Some(width) = utf8_lead_width(bytes[cand]) {
+            if cand + width > orig_cut {
+                return cand;
+            }
+            break;
+        }
+        if (bytes[cand] & 0b1100_0000) != 0b1000_0000 {
+            break;
+        }
+    }
+    orig_cut
 }
 
 #[inline]
@@ -303,6 +364,65 @@ fn is_generic_token_tail_byte(b: u8, allow_dash_underscore: bool) -> bool {
 }
 
 impl StreamRedactor<'_> {
+    /// Slides suppressed generic-tail bytes into the `keep`-byte overlap window so any
+    /// configured secret overlapping the tail of a long generic token is still matched.
+    fn slide_suppressed_tail(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.keep == 0 {
+            return;
+        }
+        if bytes.len() >= self.keep {
+            self.carry.clear();
+            self.carry
+                .extend_from_slice(&bytes[bytes.len() - self.keep..]);
+        } else {
+            self.carry.extend_from_slice(bytes);
+            if self.carry.len() > self.keep {
+                let drop = self.carry.len() - self.keep;
+                self.carry.copy_within(drop.., 0);
+                self.carry.truncate(self.keep);
+            }
+        }
+        self.redacted_prefix_len = self.carry.len();
+    }
+
+    /// Computes merged match intervals over `self.carry`, including any already-emitted
+    /// `redacted_prefix_len` span `(0, redacted_prefix_len)` so overlapping continuations
+    /// extend that single `[REDACTED]` marker without leaking or duplicating markers.
+    fn merged_carry_intervals(&self) -> Vec<(usize, usize)> {
+        let mut raw = self.redactor.find_intervals(&self.carry);
+        let mut widened: Vec<(usize, usize)> = raw
+            .drain(..)
+            .map(|(s, e)| widen_utf8_byte_span(&self.carry, s, e))
+            .collect();
+        if self.redacted_prefix_len > 0 {
+            widened.push((0, self.redacted_prefix_len));
+        }
+        merge_intervals(widened)
+    }
+
+    /// Emits `self.carry[..cut]` applying `emitted` intervals, omitting the marker and count
+    /// for a leading `(0, ..)` interval when `self.redacted_prefix_len > 0` (already emitted).
+    fn apply_emitted(&self, cut: usize, emitted: &[(usize, usize)]) -> (Vec<u8>, usize) {
+        if self.redacted_prefix_len == 0 {
+            return (apply_intervals(&self.carry[..cut], emitted), emitted.len());
+        }
+        let mut out = Vec::with_capacity(cut.saturating_sub(self.redacted_prefix_len));
+        let mut pos = 0usize;
+        let mut new_markers = 0usize;
+        for (idx, &(s, e)) in emitted.iter().enumerate() {
+            if idx == 0 && s == 0 {
+                pos = e;
+                continue;
+            }
+            out.extend_from_slice(&self.carry[pos..s]);
+            out.extend_from_slice(REDACTED_MARKER.as_bytes());
+            new_markers += 1;
+            pos = e;
+        }
+        out.extend_from_slice(&self.carry[pos..cut]);
+        (out, new_markers)
+    }
+
     pub fn push(&mut self, mut chunk: &[u8]) -> (Vec<u8>, usize) {
         if chunk.is_empty() {
             return (Vec::new(), 0);
@@ -316,20 +436,26 @@ impl StreamRedactor<'_> {
                 .iter()
                 .position(|&b| !is_generic_token_tail_byte(b, allow_dash_underscore))
             {
-                None => return (Vec::new(), 0),
+                None => {
+                    self.slide_suppressed_tail(chunk);
+                    return (Vec::new(), 0);
+                }
                 Some(idx) => {
+                    self.slide_suppressed_tail(&chunk[..idx]);
                     self.suppress_generic_tail = None;
                     chunk = &chunk[idx..];
                 }
             }
         }
 
-        // Single-copy clean-chunk fast path for large chunks: avoids copying `chunk` into `self.carry`
-        // only to immediately copy it back out into `out`.
+        // Single-copy clean-chunk fast path for large chunks (only when no redacted overlap prefix is held):
         // Soundness: every pattern in `prefilter` has length <= keep + 1, so any match spanning
         // `self.carry` into `chunk` lies wholly in `self.carry ++ chunk[..keep]`, and any match
         // starting in `chunk` lies wholly in `chunk`.
-        if chunk.len() > self.keep && !self.redactor.has_any_match(chunk) {
+        if self.redacted_prefix_len == 0
+            && chunk.len() > self.keep
+            && !self.redactor.has_any_match(chunk)
+        {
             let prev_len = self.carry.len();
             let boundary_clean = if prev_len == 0 {
                 true
@@ -356,7 +482,7 @@ impl StreamRedactor<'_> {
         self.carry.extend_from_slice(chunk);
 
         // Zero-allocation clean-chunk fast path for small chunks.
-        if !self.redactor.has_any_match(&self.carry) {
+        if self.redacted_prefix_len == 0 && !self.redactor.has_any_match(&self.carry) {
             let cut = floor_utf8_cut(&self.carry, self.carry.len().saturating_sub(self.keep));
             if cut == 0 {
                 return (Vec::new(), 0);
@@ -368,64 +494,88 @@ impl StreamRedactor<'_> {
             return (out, 0);
         }
 
-        let raw_intervals = self.redactor.find_intervals(&self.carry);
-        let intervals = merge_intervals(
-            raw_intervals
-                .into_iter()
-                .map(|(s, e)| widen_utf8_byte_span(&self.carry, s, e))
-                .collect(),
-        );
-
         // Hard upper bound on carry buffer so adversarial unbounded generic-token runs
         // (e.g. `sk_live_` + 10 MB alnum) cannot cause OOM or quadratic rescanning.
         let max_carry = (self.keep.saturating_mul(4)).max(4096);
+        let mut total_out = Vec::new();
+        let mut total_count = 0usize;
 
-        // Any match not yet complete must start at or after `cut`, because it is at most
-        // `keep + 1` bytes long. A complete match that straddles `cut` may still grow
-        // (greedy generic tokens), so hold it back whole unless we hit `max_carry`.
-        let mut cut = self.carry.len().saturating_sub(self.keep);
-        if self.carry.len() < max_carry {
-            if let Some(&(start, _)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
-                cut = start;
-            }
-        } else if let Some(&(start, end)) = intervals.iter().find(|&&(s, e)| s < cut && e > cut) {
-            if end < self.carry.len() {
-                // Match already terminated inside `carry`; flush through `end` cleanly.
-                cut = end;
-            } else {
-                // Match reaches end of `carry` at `max_carry`. If it is a growing generic token,
-                // flush the full redacted span once and suppress its remaining continuation bytes
-                // on subsequent chunks so no suffix ever leaks in plaintext.
-                if let Some(m) = generic_tokens()
-                    .find_iter(&self.carry[start..])
-                    .find(|m| start + m.end() == self.carry.len())
-                {
-                    let allow_dash_underscore =
-                        self.carry[start + m.start()..].starts_with(b"AIza");
-                    self.suppress_generic_tail = Some(allow_dash_underscore);
+        loop {
+            let intervals = self.merged_carry_intervals();
+
+            // Any match not yet complete must start at or after `safe_cut`, because it is at
+            // most `keep + 1` bytes long. A complete match that straddles `safe_cut` may still
+            // grow (greedy generic tokens or chained overlapping secrets), so hold it back
+            // whole unless it starts at 0 and `carry` reached `max_carry`.
+            let safe_cut = self.carry.len().saturating_sub(self.keep);
+            let mut cut = safe_cut;
+            let mut forced_tail_overlap = false;
+
+            if let Some(&(start, end)) = intervals.iter().find(|&&(s, e)| s < safe_cut && e > safe_cut) {
+                if start > 0 && start >= self.redacted_prefix_len {
+                    // Flush clean prefix before the straddling match; keep the match whole.
+                    cut = start;
+                } else if self.carry.len() < max_carry {
+                    cut = 0;
+                } else {
+                    // Interval starting at 0 spans past `safe_cut` at >= `max_carry`.
+                    // Flush through `end` and retain the last `keep` bytes of the flushed
+                    // redacted interval as `redacted_prefix_len` so any secret overlapping
+                    // the flush boundary (even if `end < carry.len()`) still matches and
+                    // folds into the same `[REDACTED]` marker.
+                    if end == self.carry.len() {
+                        if let Some(m) = generic_tokens()
+                            .find_iter(&self.carry[start..])
+                            .find(|m| start + m.end() == self.carry.len())
+                        {
+                            let allow_dash_underscore =
+                                self.carry[start + m.start()..].starts_with(b"AIza");
+                            self.suppress_generic_tail = Some(allow_dash_underscore);
+                        }
+                    }
+                    cut = end;
+                    forced_tail_overlap = true;
                 }
-                cut = self.carry.len();
             }
-        }
-        cut = floor_utf8_cut(&self.carry, cut);
-        if cut == 0 {
-            return (Vec::new(), 0);
-        }
 
-        let mut emitted: Vec<(usize, usize)> = Vec::new();
-        for &(s, e) in &intervals {
-            if s >= cut {
+            if !forced_tail_overlap {
+                cut = floor_utf8_cut(&self.carry, cut);
+            }
+            if cut == 0 || (self.redacted_prefix_len > 0 && cut < self.redacted_prefix_len) {
                 break;
             }
-            emitted.push((s, e.min(cut)));
+
+            let mut emitted: Vec<(usize, usize)> = Vec::new();
+            for &(s, e) in &intervals {
+                if s >= cut {
+                    break;
+                }
+                emitted.push((s, e.min(cut)));
+            }
+            let (out, count) = self.apply_emitted(cut, &emitted);
+            total_out.extend_from_slice(&out);
+            total_count += count;
+
+            if forced_tail_overlap {
+                let tail_len = self.keep.min(cut);
+                let drop_len = cut - tail_len;
+                let remaining = self.carry.len() - drop_len;
+                self.carry.copy_within(drop_len.., 0);
+                self.carry.truncate(remaining);
+                self.redacted_prefix_len = tail_len;
+            } else {
+                let remaining = self.carry.len() - cut;
+                self.carry.copy_within(cut.., 0);
+                self.carry.truncate(remaining);
+                self.redacted_prefix_len = self.redacted_prefix_len.saturating_sub(cut);
+            }
+
+            if self.carry.len() < max_carry {
+                break;
+            }
         }
-        let out = apply_intervals(&self.carry[..cut], &emitted);
 
-        let remaining = self.carry.len() - cut;
-        self.carry.copy_within(cut.., 0);
-        self.carry.truncate(remaining);
-
-        (out, emitted.len())
+        (total_out, total_count)
     }
 
     pub fn finish(mut self) -> (Vec<u8>, usize) {
@@ -436,15 +586,8 @@ impl StreamRedactor<'_> {
                 self.fail_closed()
             };
         }
-        let raw_intervals = self.redactor.find_intervals(&self.carry);
-        let intervals = merge_intervals(
-            raw_intervals
-                .into_iter()
-                .map(|(s, e)| widen_utf8_byte_span(&self.carry, s, e))
-                .collect(),
-        );
-        let out = apply_intervals(&self.carry, &intervals);
-        (out, intervals.len())
+        let intervals = self.merged_carry_intervals();
+        self.apply_emitted(self.carry.len(), &intervals)
     }
 
     fn fail_closed(&mut self) -> (Vec<u8>, usize) {

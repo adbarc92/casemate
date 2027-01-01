@@ -209,3 +209,82 @@ fn body_predicate_and_spend_field_validation_fails_closed() {
     pack.operations[post_idx].body_predicates.clear();
     pack.validate(&pack.origin).unwrap();
 }
+
+#[test]
+fn capability_url_se_boundary_gcs_cloudfront_and_projection_tree_validation() {
+    // Ordinary words ending in `se=` must NOT trigger false positives.
+    let benign = json!({"note": "phase=done case=1 response=ok"});
+    let ok = project_response_json(&benign, &paths(&["note"]), true, None).unwrap();
+    assert_eq!(ok.value, benign);
+
+    // GCS, CloudFront, percent-encoded, and real query `se=` capability URLs MUST block.
+    for url in [
+        "https://storage.googleapis.com/b/o?X-Goog-Signature=abc",
+        "https://d111.cloudfront.net/x?Key-Pair-Id=K1&Signature=abc",
+        "https://s3.amazonaws.com/b/o?X-Amz-Credential=abc",
+        "https://example.org/x?a=1&se=2027-01-01",
+        "https://example.org/x%3Fse=2027-01-01",
+        "https://example.org/x?X-Amz-Signature%3Dabc",
+    ] {
+        let raw = json!({"link": url});
+        assert!(
+            matches!(
+                project_response_json(&raw, &paths(&["link"]), true, None),
+                Err(PackError::CapabilityUrlBlocked)
+            ),
+            "expected block for {url}"
+        );
+    }
+
+    // Conflicting object/array projection paths must fail during pack.validate().
+    let mut pack = builtin_github_pack();
+    pack.operations[0].response_projection = paths(&["items.id", "items[].name"]);
+    assert!(matches!(
+        pack.validate(&pack.origin),
+        Err(PackError::InvalidProjection)
+    ));
+
+    // OpenAPI compiler preserves `in: query` parameters and rejects duplicate JSON keys.
+    let openapi = json!({
+        "openapi": "3.0.3",
+        "servers": [{"url": "https://api.query.example"}],
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "items.list",
+                    "parameters": [{"name": "limit", "in": "query"}, {"name": "Authorization", "in": "header"}],
+                    "responses": {"200": {}}
+                }
+            }
+        }
+    });
+    let compiled = compile_openapi_json("q", &openapi.to_string()).unwrap();
+    let op = compiled.operation("items.list").unwrap();
+    assert_eq!(op.query_params, vec!["limit"]);
+    assert!(!op.header_params.contains_key("Authorization"));
+
+    let dup_openapi = r#"{"openapi":"3.0.3","servers":[{"url":"https://api.q.example"}],"paths":{"/a":{"get":{"responses":{"200":{}}}},"/a":{"get":{"responses":{"200":{}}}}}}"#;
+    assert!(compile_openapi_json("dup", dup_openapi).is_err());
+
+    // Ambiguous OpenAPI parameter names declared in multiple locations must fail closed.
+    let ambig_openapi = json!({
+        "openapi": "3.0.3",
+        "servers": [{"url": "https://api.query.example"}],
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "items.ambig",
+                    "parameters": [
+                        {"name": "version", "in": "query"},
+                        {"name": "version", "in": "header"}
+                    ],
+                    "responses": {"200": {}}
+                }
+            }
+        }
+    });
+    assert!(matches!(
+        compile_openapi_json("ambig", &ambig_openapi.to_string()),
+        Err(PackError::InvalidOpenApi(_))
+    ));
+}

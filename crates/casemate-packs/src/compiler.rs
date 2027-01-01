@@ -135,6 +135,8 @@ struct OpenApiComponents {
 struct OpenApiParam {
     #[serde(default)]
     name: Option<String>,
+    #[serde(rename = "in", default)]
+    location: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -274,7 +276,9 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
     if pack_id.trim().is_empty() {
         return Err(PackError::InvalidPack("pack_id must not be empty"));
     }
-    let doc: OpenApiDoc = serde_json::from_str::<MapOnly<OpenApiDoc>>(openapi_json)?.0;
+    let parsed_val = casemate_core::parse_json_no_duplicates(openapi_json)
+        .map_err(|_| PackError::InvalidOpenApi("invalid or duplicate-key OpenAPI JSON"))?;
+    let doc: OpenApiDoc = serde_json::from_value::<MapOnly<OpenApiDoc>>(parsed_val)?.0;
 
     let version = doc
         .info
@@ -364,10 +368,71 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
             }
             let op_id = raw_id;
 
-            let mut params = path_level_params.clone();
-            params.extend(extract_params(op_obj.parameters.as_deref()));
-            params.sort_unstable();
-            params.dedup();
+            let mut all_extracted = path_level_params.clone();
+            all_extracted.extend(extract_params(op_obj.parameters.as_deref()));
+            let mut params_set: BTreeSet<String> = BTreeSet::new();
+            let mut path_param_set: BTreeSet<String> = BTreeSet::new();
+            let mut query_param_set: BTreeSet<String> = BTreeSet::new();
+            let mut header_params: BTreeMap<String, String> = BTreeMap::new();
+            // Seed path parameter names directly from `{param}` segments in the path template.
+            for seg in path_template.split('/') {
+                if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    if !name.is_empty() {
+                        path_param_set.insert(name.to_owned());
+                    }
+                }
+            }
+            for (pname, loc) in all_extracted {
+                if pname.is_empty()
+                    || pname.contains('*')
+                    || pname.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    continue;
+                }
+                match loc.as_deref() {
+                    Some("query") if pname != "body" => {
+                        if header_params.contains_key(&pname) || path_param_set.contains(&pname) {
+                            return Err(PackError::InvalidOpenApi(
+                                "ambiguous OpenAPI parameter name declared in multiple locations",
+                            ));
+                        }
+                        query_param_set.insert(pname.clone());
+                        params_set.insert(pname);
+                    }
+                    Some("header")
+                        if pname != "body"
+                            && pname
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            && !crate::is_forbidden_param_header(&pname) =>
+                    {
+                        if query_param_set.contains(&pname) || path_param_set.contains(&pname) {
+                            return Err(PackError::InvalidOpenApi(
+                                "ambiguous OpenAPI parameter name declared in multiple locations",
+                            ));
+                        }
+                        header_params.insert(pname.clone(), pname.clone());
+                        params_set.insert(pname);
+                    }
+                    Some("header") => {
+                        // Drop forbidden/non-token OpenAPI header parameters fail-closed.
+                    }
+                    Some("path") => {
+                        if query_param_set.contains(&pname) || header_params.contains_key(&pname) {
+                            return Err(PackError::InvalidOpenApi(
+                                "ambiguous OpenAPI parameter name declared in multiple locations",
+                            ));
+                        }
+                        path_param_set.insert(pname.clone());
+                        params_set.insert(pname);
+                    }
+                    _ => {
+                        params_set.insert(pname);
+                    }
+                }
+            }
+            let params: Vec<String> = params_set.into_iter().collect();
+            let query_params: Vec<String> = query_param_set.into_iter().collect();
 
             let is_mint = path_is_mint || mint.is_match(op_id.as_bytes());
 
@@ -404,8 +469,8 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
                 response_projection,
                 deny_capability_urls: true,
                 body_encoding: Default::default(),
-                query_params: Vec::new(),
-                header_params: Default::default(),
+                query_params,
+                header_params,
                 resource_template: None,
                 param_prefixes: Default::default(),
                 allowed_body_fields: Vec::new(),
@@ -448,12 +513,12 @@ fn normalize_op_id(pack_id: &str, method: &str, path: &str) -> String {
     format!("{pack_id}.{method}.{}", cleaned.join("."))
 }
 
-fn extract_params(params_val: Option<&[OpenApiParam]>) -> Vec<String> {
+fn extract_params(params_val: Option<&[OpenApiParam]>) -> Vec<(String, Option<String>)> {
     let Some(arr) = params_val else {
         return Vec::new();
     };
     arr.iter()
-        .filter_map(|p| p.name.clone())
+        .filter_map(|p| p.name.clone().map(|n| (n, p.location.clone())))
         .collect()
 }
 

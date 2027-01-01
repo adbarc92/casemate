@@ -57,6 +57,26 @@ pub fn vault_keyring(opts: &Options) -> Result<VaultKeyring> {
     )?)
 }
 
+pub fn runtime_token_pepper_ring(opts: &Options) -> Result<TokenPepperRing> {
+    let pepper = match env_secret("CASEMATE_TOKEN_PEPPER_B64")? {
+        Some(v) => v,
+        None => read_private_key(&opts.keys_dir.join("token_pepper.key"))?,
+    };
+    let old_pepper = env_secret("CASEMATE_TOKEN_PEPPER_OLD_B64")?;
+    Ok(TokenPepperRing::from_base64(
+        pepper.expose().trim(),
+        old_pepper.as_ref().map(SecretString::expose),
+    )?)
+}
+
+pub fn runtime_approver_ring(opts: &Options) -> Result<ApproverVerifyingRing> {
+    let approver = match &opts.approver_pubkey_b64 {
+        Some(v) => SecretString::new(v.clone()),
+        None => read_public_key(&opts.keys_dir.join("approver.pub"))?,
+    };
+    Ok(ApproverVerifyingRing::from_base64_csv(approver.expose())?)
+}
+
 pub fn killswitch_verifier(opts: &Options) -> Result<KillSwitchVerifier> {
     let switch = match &opts.killswitch_pubkey_b64 {
         Some(v) => SecretString::new(v.clone()),
@@ -413,11 +433,16 @@ mod sddl {
         }
         if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
             utf16(rest)
-        } else if raw.len() >= 2 && raw[1] == 0 {
-            utf16(raw)
+        } else if let Some(rest) = raw.strip_prefix(b"\xEF\xBB\xBF") {
+            String::from_utf8(rest.to_vec()).map_err(|_| anyhow!("saved ACL is not valid UTF-8"))
+        } else if let Ok(text) = std::str::from_utf8(raw) {
+            if text.lines().any(|l| l.trim().starts_with("D:")) {
+                Ok(text.to_owned())
+            } else {
+                utf16(raw).or_else(|_| Ok(text.to_owned()))
+            }
         } else {
-            let body = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
-            String::from_utf8(body.to_vec()).map_err(|_| anyhow!("saved ACL is not valid UTF-8"))
+            utf16(raw)
         }
     }
 
@@ -551,9 +576,108 @@ fn acquire_key_locks(paths: &[&Path]) -> Result<Vec<fs::File>> {
     Ok(guards)
 }
 
+fn stage_backup_copy(path: &Path, private: bool) -> Result<Option<NamedTempFile>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("cannot inspect {} for backup", path.display())));
+        }
+    };
+    ensure!(
+        meta.is_file(),
+        "refusing to back up non-regular file {}",
+        path.display()
+    );
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut bak = NamedTempFile::new_in(dir)
+        .with_context(|| format!("cannot stage backup copy in {}", dir.display()))?;
+    if private {
+        tighten_private_acl(bak.path()).with_context(|| {
+            format!(
+                "cannot restrict permissions on backup copy for {}",
+                path.display()
+            )
+        })?;
+        let raw = SecretBytes::new(
+            fs::read(path).with_context(|| format!("cannot read {} for backup", path.display()))?,
+        );
+        bak.write_all(raw.expose_bytes())?;
+    } else {
+        let raw =
+            fs::read(path).with_context(|| format!("cannot read {} for backup", path.display()))?;
+        bak.write_all(&raw)?;
+        bak.as_file().set_permissions(meta.permissions())?;
+    }
+    bak.as_file().sync_all()?;
+    Ok(Some(bak))
+}
+
+fn restore_destination(
+    path: &Path,
+    backup: Option<NamedTempFile>,
+    private: bool,
+    failures: &mut Vec<String>,
+) {
+    match backup {
+        Some(bak) => match bak.persist(path) {
+            Ok(_) => {
+                if private {
+                    if let Err(acl_err) = verify_private_acl(path) {
+                        failures.push(format!(
+                            "{} restored but ACL check failed: {acl_err}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err(pe) => {
+                let err_msg = pe.error.to_string();
+                match pe.file.keep() {
+                    Ok((_, kept)) => failures.push(format!(
+                        "{} rollback failed ({err_msg}); original retained at {}",
+                        path.display(),
+                        kept.display()
+                    )),
+                    Err(keep_err) => failures.push(format!(
+                        "{} rollback failed ({err_msg}) and backup could not be retained ({keep_err})",
+                        path.display()
+                    )),
+                }
+            }
+        },
+        None => {
+            if let Err(rm_err) = fs::remove_file(path) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    failures.push(format!(
+                        "{} cleanup removal failed ({rm_err})",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
 pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(out) {
+        ensure!(
+            force && meta.is_file(),
+            "refusing to overwrite {}",
+            out.display()
+        );
+        ensure!(
+            !meta.permissions().readonly(),
+            "refusing to overwrite read-only {}",
+            out.display()
+        );
     }
     let out_lock = lock_path_for(out)?;
     if let Some(pub_path) = pub_out {
@@ -625,27 +749,27 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
         None => None,
     };
 
-    // Publish the public key first: when rotating an existing file, rename the original file
-    // aside so rollback restores the exact original file (bytes, Unix mode, and Windows NTFS ACL).
-    let prev_pub = if let Some((pub_path, pub_dir, tmp)) = staged_pub {
-        let backup_path = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
-            let bak = pub_dir.join(format!(".casemate-pub-bak-{}.tmp", uuid::Uuid::new_v4()));
-            fs::rename(pub_path, &bak).with_context(|| {
-                format!("cannot stage rollback backup of {}", pub_path.display())
-            })?;
-            Some(bak)
+    // Take non-destructive backup copies before replacing either destination so the live
+    // private and public keys never disappear from disk during atomic replacement.
+    let prev_priv_backup = if force {
+        stage_backup_copy(out, true)?
+    } else {
+        None
+    };
+    let prev_pub = if let Some((pub_path, _pub_dir, tmp)) = staged_pub {
+        let pub_backup = if force {
+            stage_backup_copy(pub_path, false)?
         } else {
             None
         };
-        if let Err(pub_err) = tmp.persist_noclobber(pub_path) {
-            let mut err =
-                anyhow::Error::from(pub_err).context(format!("cannot publish {}", pub_path.display()));
-            if let Some(bak) = backup_path {
-                if let Err(rb_err) = fs::rename(&bak, pub_path) {
-                    err = err.context(format!("public key rollback also failed: {rb_err}"));
-                }
-            }
-            return Err(err);
+        let pub_res = if force {
+            tmp.persist(pub_path)
+        } else {
+            tmp.persist_noclobber(pub_path)
+        };
+        if let Err(pub_err) = pub_res {
+            return Err(anyhow::Error::from(pub_err)
+                .context(format!("cannot publish {}", pub_path.display())));
         }
         // Final filesystem-level equivalence guard (catches exotic Unicode NFC/NFD aliases).
         if !out_existed_before && fs::symlink_metadata(out).is_ok() {
@@ -653,38 +777,38 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
                 "refusing to write private and public key to equivalent path: {}",
                 out.display()
             );
-            let rm_res = fs::remove_file(pub_path);
-            let rb_res = match &backup_path {
-                Some(bak) => fs::rename(bak, pub_path),
-                None => Ok(()),
-            };
-            if let Err(e) = rm_res.and(rb_res) {
-                err = err.context(format!("public key rollback also failed: {e}"));
+            let mut rb_failures = Vec::new();
+            restore_destination(pub_path, pub_backup, false, &mut rb_failures);
+            if !rb_failures.is_empty() {
+                err = err.context(format!("rollback errors: {}", rb_failures.join("; ")));
             }
             return Err(err);
         }
-        Some((pub_path, backup_path))
+        Some((pub_path, pub_backup))
     } else {
         None
     };
 
-    if let Err(err) = publish(staged, out, secret_b64.as_bytes(), force) {
-        if let Some((pub_path, backup_path)) = prev_pub {
-            let rm_res = fs::remove_file(pub_path);
-            let rb_res = match &backup_path {
-                Some(bak) => fs::rename(bak, pub_path),
-                None => Ok(()),
-            };
-            if let Err(rb_err) = rm_res.and(rb_res) {
-                return Err(err.context(format!("public key rollback also failed: {rb_err}")));
-            }
+    if let Err(mut err) = publish(staged, out, secret_b64.as_bytes(), force) {
+        let mut rb_failures = Vec::new();
+        // Only restore `out` when we backed up a prior key (`force` rotation);
+        // when `prev_priv_backup` is `None`, either `persist_noclobber` refused to
+        // touch a pre-existing file or `publish` already removed a non-private file.
+        if prev_priv_backup.is_some() {
+            restore_destination(out, prev_priv_backup, true, &mut rb_failures);
+        }
+        if let Some((pub_path, pub_backup)) = prev_pub {
+            restore_destination(pub_path, pub_backup, false, &mut rb_failures);
+        }
+        if !rb_failures.is_empty() {
+            err = err.context(format!("rollback errors: {}", rb_failures.join("; ")));
         }
         return Err(err);
     }
 
-    if let Some((_, Some(bak))) = prev_pub {
-        let _ = fs::remove_file(bak);
-    }
+    // Backups are NamedTempFiles and clean up automatically on drop after success.
+    drop(prev_priv_backup);
+    drop(prev_pub);
 
     let mut payload = json!({
         "generated": true,
@@ -709,6 +833,18 @@ pub fn print_pubkey(key_path: &Path) -> Result<()> {
 
 pub fn init(dir: &Path, force: bool) -> Result<()> {
     fs::create_dir_all(dir)?;
+    let init_lock_path = dir.join(".casemate-init.lock");
+    let init_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&init_lock_path)
+        .with_context(|| format!("cannot open init lock {}", init_lock_path.display()))?;
+    init_lock
+        .try_lock()
+        .map_err(|_| anyhow!("another casemate init process holds lock {}", init_lock_path.display()))?;
+
     let approver = SigningKey::generate(&mut OsRng);
     let switch = SigningKey::generate(&mut OsRng);
     let initial = signed_switch(&switch, 0, 0, "initial".into())?;
@@ -726,13 +862,70 @@ pub fn init(dir: &Path, force: bool) -> Result<()> {
         ),
     ];
     let paths: Vec<_> = files.iter().map(|(name, _)| dir.join(name)).collect();
-    let staged = paths
-        .iter()
-        .map(|p| stage(p, force))
-        .collect::<Result<Vec<_>>>()?;
-    for ((path, file), (_, data)) in paths.iter().zip(staged).zip(files) {
-        publish(file, path, data.as_bytes(), force)?;
+
+    // Stage, write, and sync EVERY file plus non-destructive backup copies before modifying
+    // any destination so disk-full or write errors never leave a half-initialized keyset.
+    let mut prepared: Vec<(std::path::PathBuf, NamedTempFile, Option<NamedTempFile>)> =
+        Vec::with_capacity(files.len());
+    for (path, (_, data)) in paths.iter().zip(&files) {
+        let mut tmp = stage(path, force)?;
+        tmp.write_all(data.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        let backup = if force {
+            stage_backup_copy(path, true)?
+        } else {
+            None
+        };
+        prepared.push((path.clone(), tmp, backup));
     }
+
+    let mut committed: Vec<(std::path::PathBuf, Option<NamedTempFile>)> =
+        Vec::with_capacity(files.len());
+    let mut publish_err: Option<anyhow::Error> = None;
+
+    for (path, tmp, backup) in prepared {
+        let persist_res = if force {
+            tmp.persist(&path)
+        } else {
+            tmp.persist_noclobber(&path)
+        };
+        match persist_res {
+            Ok(_) => {
+                if let Err(acl_err) = verify_private_acl(&path) {
+                    committed.push((path.clone(), backup));
+                    publish_err = Some(acl_err.context(format!(
+                        "{} was not private after publishing",
+                        path.display()
+                    )));
+                    break;
+                }
+                committed.push((path, backup));
+            }
+            Err(e) => {
+                publish_err = Some(
+                    anyhow::Error::from(e).context(format!("cannot publish {}", path.display())),
+                );
+                break;
+            }
+        }
+    }
+
+    if let Some(mut err) = publish_err {
+        let mut rb_failures = Vec::new();
+        for (path, backup) in committed.into_iter().rev() {
+            restore_destination(&path, backup, true, &mut rb_failures);
+        }
+        if !rb_failures.is_empty() {
+            err = err.context(format!(
+                "keyset rollback errors (manual recovery may be required): {}",
+                rb_failures.join("; ")
+            ));
+        }
+        return Err(err);
+    }
+
+    drop(committed);
+
     print_json(&json!({
         "approver_key_id":key_id_for_verifying_key(&approver.verifying_key()),
         "killswitch_key_id":initial.payload.signer_key_id,
@@ -834,6 +1027,15 @@ mod tests {
             assert_eq!(decoded, text);
             check_owner_only_dacl(&decoded, SID).unwrap();
         }
+        // Non-ASCII filename at start of BOM-less UTF-16LE must still decode cleanly.
+        let non_ascii = format!("中.key\r\nD:PAI(A;;FA;;;{SID})\r\n");
+        let non_ascii_utf16: Vec<u8> = non_ascii
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let decoded = decode_save_file(&non_ascii_utf16).unwrap();
+        assert_eq!(decoded, non_ascii);
+        check_owner_only_dacl(&decoded, SID).unwrap();
         assert!(decode_save_file(&[0xFF, 0xFE, b'D']).is_err());
     }
 

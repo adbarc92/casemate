@@ -217,6 +217,21 @@ async fn reject_invalid_requests_before_sending() {
         })
         .await;
     }
+    for query in [
+        "_method=DELETE",
+        "%5fmethod=DELETE",
+        "%5Fmethod=DELETE",
+        "a=1&_method=DELETE",
+        "a=1;_method=DELETE",
+        "?_method=DELETE",
+        "x=1&%5fmethod=PUT",
+    ] {
+        denied(CapabilityRequest {
+            query: Some(query.into()),
+            ..request()
+        })
+        .await;
+    }
     let mut cfg = cfg;
     cfg.allowed_path_prefixes.clear();
     assert!(matches!(

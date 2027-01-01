@@ -3,7 +3,7 @@
 //! an independently retained checkpoint before relying on them.
 
 use crate::{write_atomic, McpError};
-use casemate_core::canonical_json_bytes;
+use casemate_core::{canonical_json_bytes, parse_json_no_duplicates};
 use casemate_lease::{ActionReceipt, ReceiptCheckpoint};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -36,7 +36,9 @@ impl PersistentReceiptStore {
             if !line.ends_with('\n') {
                 return Err(McpError::InvalidRequest("incomplete receipt line".into()));
             }
-            receipts.push(serde_json::from_str(&line)?);
+            let val = parse_json_no_duplicates(&line)
+                .map_err(|_| McpError::InvalidRequest("invalid or duplicate-key receipt JSON".into()))?;
+            receipts.push(serde_json::from_value(val)?);
             line.clear();
         }
         Ok(receipts)
@@ -48,7 +50,10 @@ impl PersistentReceiptStore {
     }
 
     pub fn load_checkpoint(path: &Path) -> Result<ReceiptCheckpoint, McpError> {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        let text = fs::read_to_string(path)?;
+        let val = parse_json_no_duplicates(&text)
+            .map_err(|_| McpError::InvalidRequest("invalid or duplicate-key checkpoint JSON".into()))?;
+        Ok(serde_json::from_value(val)?)
     }
 }
 

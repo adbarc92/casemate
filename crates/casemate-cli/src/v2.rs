@@ -5,8 +5,8 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use casemate_core::{
-    validate_slug, Action, CasemateError, CanonicalHost, NewAuditEvent, SecretBytes, SecretName,
-    SecretString, StoredSecretRecord,
+    canonical_sha256_hex, parse_json_no_duplicates, validate_slug, Action, CasemateError,
+    CanonicalHost, NewAuditEvent, SecretBytes, SecretName, SecretString, StoredSecretRecord,
 };
 use casemate_crypto::{
     check_action_allowed, destination_pin_hash, KillSwitchVerifier, SecretOwner, TokenPepperRing,
@@ -21,16 +21,18 @@ use casemate_lease::{
 };
 use casemate_mcp::{
     apply_workspace_migration, run_pinned_redacted, scan_workspace_for_secrets, HttpPackExecutor,
-    KillSwitchGate, McpError, McpServer, OAuth2CredentialManager, OAuth2PersistFn,
-    OAuth2TokenRecord, PersistentReceiptStore, PinnedCommandSpec, QuotaClaimRequest, QuotaGate,
+    KillSwitchGate, McpError, McpServer, OAuth2CredentialManager, OAuth2LockFn, OAuth2LockGuard,
+    OAuth2PersistFn, OAuth2ReloadFn, OAuth2TokenRecord, PersistentReceiptStore, PinnedCommandSpec,
+    QuotaClaimRequest, QuotaGate,
 };
 use casemate_packs::{
     builtin_cloudflare_pack, builtin_github_pack, builtin_private_saas_sample_pack,
     compile_openapi_json, CapabilityPack, PackOperation, PackRiskClass,
 };
 use casemate_store::{LeaseQuotaClaim, SqliteStore};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -42,11 +44,33 @@ use std::sync::{
 };
 use url::Url;
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_json_strict<T: DeserializeOwned>(raw: &str, context_msg: &str) -> Result<T> {
+    let val = parse_json_no_duplicates(raw)
+        .map_err(|e| anyhow::anyhow!("{context_msg}: {e}"))?;
+    serde_json::from_value(val).with_context(|| context_msg.to_owned())
+}
+
 fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
     let bytes = STANDARD
         .decode(b64.trim())
         .context("invalid base64 public key")?;
     let key = VerifyingKey::try_from(bytes.as_slice()).context("invalid Ed25519 public key")?;
+    ensure!(!key.is_weak(), "weak (small-order) Ed25519 public key rejected");
     Ok(key)
 }
 
@@ -270,8 +294,8 @@ impl FileDirStepUpApprover {
             format!("approval directory {} does not exist", dir.display())
         })?;
         ensure!(
-            meta.is_dir() && !meta.file_type().is_symlink(),
-            "approval directory {} must be a real directory (not a symlink)",
+            meta.is_dir() && !is_reparse_point(&meta),
+            "approval directory {} must be a real directory (not a symlink or junction)",
             dir.display()
         );
         Ok(Self {
@@ -285,11 +309,51 @@ impl FileDirStepUpApprover {
     }
 
     fn try_consume_once(&self, digest: &ApprovalDigest, now: DateTime<Utc>) -> Result<bool, LeaseError> {
+        struct ClaimCleanup {
+            claimed: PathBuf,
+            original: PathBuf,
+            restore_on_drop: bool,
+        }
+        impl Drop for ClaimCleanup {
+            fn drop(&mut self) {
+                if self.restore_on_drop {
+                    // Atomic no-clobber restore: `hard_link` fails with `AlreadyExists` if a
+                    // newer approval was written to `original`, never overwriting it.
+                    match fs::hard_link(&self.claimed, &self.original) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&self.claimed);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            let _ = fs::remove_file(&self.claimed);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                claimed = %self.claimed.display(),
+                                original = %self.original.display(),
+                                "failed to restore transiently unreadable step-up approval; preserving claimed file"
+                            );
+                        }
+                    }
+                    return;
+                }
+                let _ = fs::remove_file(&self.claimed);
+            }
+        }
+        fn is_transient_io_err(e: &io::Error) -> bool {
+            matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::PermissionDenied
+            ) || matches!(e.raw_os_error(), Some(32 | 33))
+        }
+
         if !is_valid_sha256_hex(&digest.sha256_hex) {
             return Ok(false);
         }
         let dir_meta = match fs::symlink_metadata(&self.dir) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => m,
+            Ok(m) if m.is_dir() && !is_reparse_point(&m) => m,
             _ => return Ok(false),
         };
         let _ = dir_meta;
@@ -298,22 +362,58 @@ impl FileDirStepUpApprover {
             Ok(m) => m,
             Err(_) => return Ok(false),
         };
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_STEP_UP_FILE_BYTES {
+        if !meta.is_file() || is_reparse_point(&meta) || meta.len() > MAX_STEP_UP_FILE_BYTES {
             return Ok(false);
         }
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        let Ok(file) = fs::File::open(&path) else {
+        // Atomically claim the approval file under a unique name so concurrent waiters never
+        // double-read it and cleanup never deletes a newly published approval for the same digest.
+        let claimed = self
+            .dir
+            .join(format!(".casemate-claim-{}.tmp", uuid::Uuid::new_v4()));
+        if fs::rename(&path, &claimed).is_err() {
+            return Ok(false);
+        }
+        let mut cleanup = ClaimCleanup {
+            claimed: claimed.clone(),
+            original: path,
+            restore_on_drop: false,
+        };
+
+        let file = match fs::File::open(&claimed) {
+            Ok(f) => f,
+            Err(e) => {
+                cleanup.restore_on_drop = is_transient_io_err(&e);
+                return Ok(false);
+            }
+        };
+        let fmeta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                cleanup.restore_on_drop = is_transient_io_err(&e);
+                return Ok(false);
+            }
+        };
+        if !fmeta.is_file() || is_reparse_point(&fmeta) || fmeta.len() > MAX_STEP_UP_FILE_BYTES {
+            return Ok(false);
+        }
+        let mut buf = Vec::with_capacity(fmeta.len() as usize);
+        match file.take(MAX_STEP_UP_FILE_BYTES + 1).read_to_end(&mut buf) {
+            Ok(_) => {}
+            Err(e) => {
+                cleanup.restore_on_drop = is_transient_io_err(&e);
+                return Ok(false);
+            }
+        }
+        if buf.len() as u64 > MAX_STEP_UP_FILE_BYTES {
+            return Ok(false);
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
             return Ok(false);
         };
-        if file
-            .take(MAX_STEP_UP_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || buf.len() as u64 > MAX_STEP_UP_FILE_BYTES
-        {
+        let Ok(val) = parse_json_no_duplicates(text) else {
             return Ok(false);
-        }
-        let Ok(approval) = serde_json::from_slice::<SignedStepUpApproval>(&buf) else {
+        };
+        let Ok(approval) = serde_json::from_value::<SignedStepUpApproval>(val) else {
             return Ok(false);
         };
         if approval.verify(&self.owner_pubkey, digest, now).is_err() {
@@ -344,7 +444,6 @@ impl FileDirStepUpApprover {
             }
             seen.insert(approval.payload.jti.clone());
         }
-        let _ = fs::remove_file(&path);
         Ok(true)
     }
 }
@@ -445,7 +544,7 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
         LeaseCmd::Digest { spec } => {
             let raw = fs::read_to_string(&spec)
                 .with_context(|| format!("failed to read {}", spec.display()))?;
-            let parsed: LeaseSpec = serde_json::from_str(&raw).context("invalid LeaseSpec JSON")?;
+            let parsed: LeaseSpec = parse_json_strict(&raw, "invalid LeaseSpec JSON")?;
             let digest = render_approval_digest(&parsed);
             print_json(&digest)
         }
@@ -457,7 +556,7 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
         } => {
             let raw = fs::read_to_string(&spec)
                 .with_context(|| format!("failed to read {}", spec.display()))?;
-            let parsed: LeaseSpec = serde_json::from_str(&raw).context("invalid LeaseSpec JSON")?;
+            let parsed: LeaseSpec = parse_json_strict(&raw, "invalid LeaseSpec JSON")?;
             let signing_key = load_signing_key(&owner_key)?;
             let holder_key = parse_verifying_key(&holder_pubkey_b64)?;
             let signed = SignedLease::issue_root(parsed, &signing_key, &holder_key)?;
@@ -486,14 +585,26 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
         } => {
             let raw = fs::read_to_string(&lease)
                 .with_context(|| format!("failed to read {}", lease.display()))?;
-            let parent: SignedLease =
-                serde_json::from_str(&raw).context("invalid SignedLease JSON")?;
+            let parent: SignedLease = parse_json_strict(&raw, "invalid SignedLease JSON")?;
             let signing_key = load_signing_key(&holder_key)?;
             let next_holder = parse_verifying_key(&next_holder_pubkey_b64)?;
-            let expires_at_cap = ttl_secs.map(|s| Utc::now() + Duration::seconds(s));
+            let expires_at_cap = match ttl_secs {
+                Some(s) => {
+                    ensure!(s > 0, "ttl_secs must be positive");
+                    let delta = TimeDelta::try_seconds(s)
+                        .ok_or_else(|| anyhow::anyhow!("ttl_secs out of range"))?;
+                    Some(
+                        Utc::now()
+                            .checked_add_signed(delta)
+                            .ok_or_else(|| anyhow::anyhow!("expires_at_cap timestamp overflow"))?,
+                    )
+                }
+                None => None,
+            };
             let max_calls_per_window_cap = match (max_calls_per_window_limit, max_calls_per_window_secs) {
                 (Some(limit), Some(window_secs)) => Some(CallWindowQuota { limit, window_secs }),
-                _ => None,
+                (None, None) => None,
+                _ => bail!("provide both --max-calls-per-window-limit and --max-calls-per-window-secs"),
             };
             let params = AttenuationParams {
                 actor_id,
@@ -529,8 +640,7 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
         } => {
             let raw = fs::read_to_string(&lease)
                 .with_context(|| format!("failed to read {}", lease.display()))?;
-            let signed: SignedLease =
-                serde_json::from_str(&raw).context("invalid SignedLease JSON")?;
+            let signed: SignedLease = parse_json_strict(&raw, "invalid SignedLease JSON")?;
             let owner_key = parse_verifying_key(&owner_pubkey_b64)?;
             let effective = signed.verify(&owner_key, Utc::now())?;
             print_json(&json!({
@@ -564,8 +674,8 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
                         format!("approval directory {} does not exist", dir.display())
                     })?;
                     ensure!(
-                        meta.is_dir() && !meta.file_type().is_symlink(),
-                        "approval directory {} must be a real directory (not a symlink)",
+                        meta.is_dir() && !is_reparse_point(&meta),
+                        "approval directory {} must be a real directory (not a symlink or junction)",
                         dir.display()
                     );
                     dir.join(format!("{digest}.approval.json"))
@@ -646,7 +756,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
             let lease_raw = fs::read_to_string(&lease)
                 .with_context(|| format!("failed to read {}", lease.display()))?;
             let signed_lease: SignedLease =
-                serde_json::from_str(&lease_raw).context("invalid SignedLease JSON")?;
+                parse_json_strict(&lease_raw, "invalid SignedLease JSON")?;
             let owner_key = resolve_owner_verifying_key(
                 owner_pubkey_b64.as_deref(),
                 owner_pubkey_file.as_deref(),
@@ -709,6 +819,115 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                         let p_vault = rec.meta.vault.clone();
                         let p_name = rec.meta.name.clone();
                         let expected_version = Arc::new(AtomicU64::new(rec.meta.version));
+
+                        let reload_store = store.clone();
+                        let reload_ring = keyring.clone();
+                        let r_tenant = rec.meta.tenant.clone();
+                        let r_vault = rec.meta.vault.clone();
+                        let r_name = rec.meta.name.clone();
+                        let r_expected_version = expected_version.clone();
+                        let r_pack = loaded_pack.clone();
+                        let r_loopback = loopback_override.clone();
+                        let allow_loopback_flag = loopback_override.is_some();
+
+                        let reload_fn: OAuth2ReloadFn = Box::new(move || {
+                            let current = reload_store
+                                .get_secret_record(&r_tenant, &r_vault, &r_name)
+                                .map_err(|_| {
+                                    McpError::OperationDenied(
+                                        "failed to reload oauth2 secret from vault".into(),
+                                    )
+                                })?;
+                            let expected = r_expected_version.load(Ordering::Acquire);
+                            if current.meta.version <= expected {
+                                return Ok(None);
+                            }
+                            verify_secret_origin_binding(
+                                &current,
+                                &r_pack,
+                                r_loopback.as_deref(),
+                            )
+                            .map_err(|_| {
+                                McpError::OperationDenied(
+                                    "reloaded oauth2 secret failed origin pin check".into(),
+                                )
+                            })?;
+                            let owner = SecretOwner {
+                                tenant: &current.meta.tenant,
+                                vault: &current.meta.vault,
+                                name: &current.meta.name,
+                                version: current.meta.version,
+                            };
+                            let decrypted = reload_ring
+                                .decrypt(&owner, &current.ciphertext)
+                                .map_err(|_| {
+                                    McpError::OperationDenied(
+                                        "failed to decrypt reloaded oauth2 secret".into(),
+                                    )
+                                })?;
+                            let text = std::str::from_utf8(decrypted.expose_bytes()).map_err(|_| {
+                                McpError::OperationDenied(
+                                    "reloaded oauth2 secret is not valid UTF-8".into(),
+                                )
+                            })?;
+                            let reloaded =
+                                OAuth2TokenRecord::from_secret_json(&SecretString::new(text.to_owned()))?;
+                            let (_u, thost) = reloaded.validated_token_host(allow_loopback_flag)?;
+                            let expected_token_target = format!("http:{thost}");
+                            if !current
+                                .meta
+                                .allowed_targets
+                                .iter()
+                                .any(|t| t == &expected_token_target)
+                            {
+                                return Err(McpError::OperationDenied(
+                                    "reloaded oauth2 token_url host is not pinned".into(),
+                                ));
+                            }
+                            r_expected_version.store(current.meta.version, Ordering::Release);
+                            Ok(Some(reloaded))
+                        });
+
+                        // Scope the OAuth2 refresh lock per (tenant, vault, secret_name) so
+                        // independent credentials never serialize behind each other, and align
+                        // the lock wait budget (25s) above the 20s upstream refresh timeout.
+                        let cred_tag = canonical_sha256_hex(&json!([
+                            &rec.meta.tenant,
+                            &rec.meta.vault,
+                            &rec.meta.name
+                        ]))?;
+                        let mut lock_os = opts.db.as_os_str().to_owned();
+                        lock_os.push(format!(".oauth2.{}.lock", &cred_tag[..16]));
+                        let oauth_lock_path = PathBuf::from(lock_os);
+                        let lock_fn: OAuth2LockFn = Box::new(move || {
+                            let file = fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create(true)
+                                .truncate(false)
+                                .open(&oauth_lock_path)
+                                .map_err(|_| {
+                                    McpError::OperationDenied(
+                                        "failed to open oauth2 cross-process lock".into(),
+                                    )
+                                })?;
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(25);
+                            loop {
+                                match file.try_lock() {
+                                    Ok(()) => return Ok(Box::new(file) as OAuth2LockGuard),
+                                    Err(_) if std::time::Instant::now() < deadline => {
+                                        std::thread::sleep(std::time::Duration::from_millis(20));
+                                    }
+                                    Err(_) => {
+                                        return Err(McpError::OperationDenied(
+                                            "timed out waiting for oauth2 refresh lock".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+
                         let persist_fn: OAuth2PersistFn = Box::new(move |new_json: &SecretString| {
                             let current = persist_store
                                 .get_secret_record(&p_tenant, &p_vault, &p_name)
@@ -755,11 +974,14 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                             expected_version.store(next_version, Ordering::Release);
                             Ok(())
                         });
-                        let mgr = Arc::new(OAuth2CredentialManager::new(
-                            oauth_rec,
-                            loopback_override.is_some(),
-                            Some(persist_fn),
-                        )?);
+                        let mgr = Arc::new(
+                            OAuth2CredentialManager::new(
+                                oauth_rec,
+                                loopback_override.is_some(),
+                                Some(persist_fn),
+                            )?
+                            .with_coordination(Some(reload_fn), Some(lock_fn)),
+                        );
                         let red_secrets = mgr.redaction_secrets();
                         let refs: Vec<&SecretString> = red_secrets.iter().collect();
                         let redactor = Redactor::from_secrets(&refs);
@@ -904,16 +1126,27 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
 
             let stdin = io::stdin();
             let stdout = io::stdout();
-            server.serve_stdio(stdin.lock(), stdout.lock())?;
-
-            if let Some(r_path) = receipts_file {
-                for r in server.journal.new_receipts() {
-                    PersistentReceiptStore::append_to_file(&r_path, r)?;
+            let receipts_path = receipts_file.as_deref();
+            let checkpoint_path = checkpoint_file.as_deref();
+            let mut persisted_any = false;
+            server.serve_stdio_with_receipt_hook(stdin.lock(), stdout.lock(), |receipt, journal| {
+                if let Some(r_path) = receipts_path {
+                    PersistentReceiptStore::append_to_file(r_path, receipt)?;
                 }
-            }
-            if let Some(cp_path) = checkpoint_file {
-                let cp = server.journal.checkpoint();
-                PersistentReceiptStore::write_checkpoint(&cp_path, &cp)?;
+                if let Some(cp_path) = checkpoint_path {
+                    let cp = journal.checkpoint();
+                    PersistentReceiptStore::write_checkpoint(cp_path, &cp)?;
+                }
+                persisted_any = true;
+                Ok(())
+            })?;
+
+            // If no calls occurred in this session, still persist the checkpoint if requested.
+            if !persisted_any {
+                if let Some(cp_path) = checkpoint_path {
+                    let cp = server.journal.checkpoint();
+                    PersistentReceiptStore::write_checkpoint(cp_path, &cp)?;
+                }
             }
             Ok(())
         }
@@ -1012,6 +1245,22 @@ pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
                 json!({ "path": pepper_path.display().to_string(), "error": err.to_string() }),
             ),
         }
+    }
+    match keys::runtime_token_pepper_ring(opts) {
+        Ok(_) => record("runtime_token_pepper_ring", true, json!({ "ok": true })),
+        Err(err) => record(
+            "runtime_token_pepper_ring",
+            false,
+            json!({ "error": err.to_string() }),
+        ),
+    }
+    match keys::runtime_approver_ring(opts) {
+        Ok(_) => record("runtime_approver_ring", true, json!({ "ok": true })),
+        Err(err) => record(
+            "runtime_approver_ring",
+            false,
+            json!({ "error": err.to_string() }),
+        ),
     }
     for (priv_name, pub_name) in [
         ("approver.ed25519", "approver.pub"),
@@ -1242,8 +1491,7 @@ pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
         let lease_res = owner_key_res.and_then(|owner_key| {
             let raw = fs::read_to_string(lease_path)
                 .with_context(|| format!("failed to read {}", lease_path.display()))?;
-            let signed: SignedLease =
-                serde_json::from_str(&raw).context("invalid SignedLease JSON")?;
+            let signed: SignedLease = parse_json_strict(&raw, "invalid SignedLease JSON")?;
             let effective = signed.verify(&owner_key, now)?;
             Ok(effective)
         });
@@ -1273,7 +1521,7 @@ pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
             let raw = fs::read_to_string(receipts_path)
                 .with_context(|| format!("failed to read {}", receipts_path.display()))?;
             let list: Vec<ActionReceipt> = if raw.trim_start().starts_with('[') {
-                serde_json::from_str(&raw).context("invalid ActionReceipt[] JSON")?
+                parse_json_strict(&raw, "invalid ActionReceipt[] JSON")?
             } else {
                 PersistentReceiptStore::load_from_file(receipts_path)?
             };
@@ -1384,7 +1632,7 @@ pub fn receipt(cmd: ReceiptCmd) -> Result<()> {
             let raw = fs::read_to_string(&receipts)
                 .with_context(|| format!("failed to read {}", receipts.display()))?;
             let list: Vec<ActionReceipt> = if raw.trim_start().starts_with('[') {
-                serde_json::from_str(&raw).context("invalid ActionReceipt[] JSON")?
+                parse_json_strict(&raw, "invalid ActionReceipt[] JSON")?
             } else {
                 PersistentReceiptStore::load_from_file(&receipts)?
             };

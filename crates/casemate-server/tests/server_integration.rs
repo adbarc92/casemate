@@ -785,6 +785,20 @@ async fn capability_read_and_approved_write_with_redaction() {
     let r = h.admin_post("/v1/call", json!({"request": unpinned})).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
+    // FQDN http:<host> target must pin request.host to the same host.
+    let r = h
+        .put_secret("FQDN_KEY", Some(API_SECRET), &["http:api.good.com"])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut fqdn_mismatch = cap_request("GET", "/v1/echo");
+    fqdn_mismatch.target = "http:api.good.com".into();
+    fqdn_mismatch.secret_name = "FQDN_KEY".into();
+    // host is still API_HOST ("api.localhost") != "api.good.com"
+    let r = h
+        .admin_post("/v1/call", json!({"request": fqdn_mismatch}))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+
     // A read-only agent can read but not write, even with a valid seal.
     let r = h
         .admin_post(

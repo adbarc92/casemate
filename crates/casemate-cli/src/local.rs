@@ -130,14 +130,29 @@ pub fn open(mut opts: Options, cmd: &Command) -> Result<BrokerState> {
     Ok(state)
 }
 
-// Serialize first-admin creation across local CLI processes. A remote admin
-// can only mint if an admin already exists.
-pub fn admin_lock(db: &Path) -> Result<tempfile::TempPath> {
+pub struct AdminLockGuard {
+    _file: std::fs::File,
+}
+
+// Serialize first-admin creation across local CLI processes using an OS-backed
+// exclusive file lock so an abrupt crash never leaves behind a stale lockfile.
+pub fn admin_lock(db: &Path) -> Result<AdminLockGuard> {
     let mut path = db.as_os_str().to_owned();
     path.push(".admin.lock");
-    std::fs::File::create_new(&path)
-        .with_context(|| format!("cannot acquire admin lock {}", Path::new(&path).display()))?;
-    Ok(tempfile::TempPath::try_from_path(path)?)
+    let lock_path = Path::new(&path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .with_context(|| format!("cannot open admin lock {}", lock_path.display()))?;
+    file.try_lock()
+        .map_err(|_| anyhow::anyhow!("cannot acquire admin lock {}", lock_path.display()))?;
+    Ok(AdminLockGuard { _file: file })
 }
 
 pub fn bootstrap(

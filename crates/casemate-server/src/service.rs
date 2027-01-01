@@ -969,6 +969,15 @@ impl BrokerState {
                 "host must already be canonical (lowercase)".into(),
             ));
         }
+        // When the target pins a concrete DNS hostname (`http:<fqdn>`), require exact match
+        // with `req.host` so a host-pinned secret can never be routed to another allowlisted host.
+        if let Ok(pinned_host) = CanonicalHost::parse(target.name()) {
+            if pinned_host != host {
+                return Err(forbidden(
+                    "capability request host does not match host-pinned http target",
+                ));
+            }
+        }
         CanonicalPath::parse(&req.path)?;
         let action = match req.method.as_str() {
             "GET" | "HEAD" => Action::CapabilityCallRead,

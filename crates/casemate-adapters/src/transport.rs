@@ -4,6 +4,7 @@ use casemate_core::{CasemateError, CanonicalHost, Result, SyncTargetResult};
 use casemate_guard::{
     build_pinned_http_client_with_scheme, resolve_and_validate, EgressPolicy, ValidatedEndpoint,
 };
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use reqwest::{Client, Method, Response, Url};
 use serde_json::Value;
 
@@ -139,11 +140,20 @@ impl SyncEndpoint {
         let response = self
             .client
             .request(method, self.url.clone())
+            .header(ACCEPT_ENCODING, "identity")
             .bearer_auth(token)
             .json(payload)
             .send()
             .await
             .map_err(request_error)?;
+        for enc in response.headers().get_all(CONTENT_ENCODING) {
+            let raw = enc.to_str().unwrap_or("").trim();
+            if !raw.is_empty() && !raw.eq_ignore_ascii_case("identity") {
+                return Err(CasemateError::AdapterError(
+                    "compressed upstream sync response refused to preserve redaction".into(),
+                ));
+            }
+        }
         let status = response.status();
         let mut body = Vec::new();
         read_limited(response, 2 * 1024 * 1024, |chunk| {
@@ -152,12 +162,17 @@ impl SyncEndpoint {
         .await?;
         // Inspect the envelope before scrubbing. A secret could itself be
         // "errors" or "false", masking a provider failure on HTTP 200.
-        let failed = serde_json::from_slice::<Value>(&body).is_ok_and(|json| {
-            json["success"] == false
-                || json["errors"]
-                    .as_array()
-                    .is_some_and(|errors| !errors.is_empty())
-        });
+        // Require a valid JSON object envelope on HTTP 2xx so plain-text / HTML
+        // proxy pages never falsely report a completed sync.
+        let failed = match serde_json::from_slice::<Value>(&body) {
+            Ok(json) if json.is_object() => {
+                json["success"] == false
+                    || json["errors"]
+                        .as_array()
+                        .is_some_and(|errors| !errors.is_empty())
+            }
+            _ => true,
+        };
         result.status_code = Some(status.as_u16());
         result.ok = status.is_success() && !failed;
         result.message = if result.ok {

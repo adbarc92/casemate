@@ -19,10 +19,18 @@ fn sensitive_automaton() -> &'static AhoCorasick {
         const MARKERS: &[&str] = &[
             "x-amz-signature",
             "x-amz-security-token",
+            "x-amz-credential",
+            "x-goog-signature",
+            "x-goog-credential",
+            "awsaccesskeyid=",
+            "key-pair-id=",
+            "signature=",
             "sig=",
             "token=",
             "sas=",
-            "se=",
+            "x-amz-signature%3d",
+            "sig%3d",
+            "token%3d",
             "download_url",
             "signed_url",
             "access_token",
@@ -46,8 +54,45 @@ fn sensitive_automaton() -> &'static AhoCorasick {
     })
 }
 
+/// Boundary-aware check for Azure SAS expiry param `se=` so `https://.../blob?se=2027` or key `se=`
+/// is blocked while ordinary words like `phase=done` or `case=1` are not false positives.
+fn has_azure_sas_se_param(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 {
+        return false;
+    }
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i].eq_ignore_ascii_case(&b's')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'e')
+            && bytes[i + 2] == b'='
+        {
+            if i == 0 {
+                return true;
+            }
+            let prev = bytes[i - 1];
+            if matches!(prev, b'?' | b'&' | b';' | b'/' | b' ' | b'\t') {
+                return true;
+            }
+            // Also catch percent-encoded query separators (`%3fse=`, `%26se=`, `%3bse=`).
+            if i >= 3 && bytes[i - 3] == b'%' {
+                let d1 = bytes[i - 2].to_ascii_lowercase();
+                let d2 = bytes[i - 1].to_ascii_lowercase();
+                if matches!((d1, d2), (b'3', b'f') | (b'2', b'6') | (b'3', b'b')) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn is_sensitive(text: &str) -> bool {
-    sensitive_automaton().is_match(text.as_bytes())
+    sensitive_automaton().is_match(text.as_bytes()) || has_azure_sas_se_param(text.as_bytes())
+}
+
+pub(crate) fn validate_projection_paths(paths: &[String]) -> Result<(), PackError> {
+    Selection::parse(paths, false, None).map(|_| ())
 }
 
 #[derive(Default)]

@@ -64,23 +64,44 @@ impl SqliteStore {
     }
 
     fn configure(mut conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;",
-        )
-        .map_err(storage_error)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        tx.execute_batch(include_str!("schema.sql"))
-            .map_err(storage_error)?;
-        tx.commit().map_err(storage_error)?;
-        Ok(Self {
-            connection: Mutex::new(conn),
-        })
+        let mut last_err = None;
+        for attempt in 0..10 {
+            let setup = conn
+                .execute_batch(
+                    "PRAGMA busy_timeout = 5000;
+                     PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = FULL;
+                     PRAGMA foreign_keys = ON;
+                     PRAGMA temp_store = MEMORY;",
+                )
+                .and_then(|()| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute_batch(include_str!("schema.sql"))?;
+                    tx.commit()
+                });
+            match setup {
+                Ok(()) => {
+                    return Ok(Self {
+                        connection: Mutex::new(conn),
+                    });
+                }
+                Err(rusqlite::Error::SqliteFailure(code, _))
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && attempt < 9 =>
+                {
+                    last_err = Some(rusqlite::Error::SqliteFailure(code, None));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(err) => return Err(storage_error(err)),
+            }
+        }
+        Err(storage_error(
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "database busy during open".into()),
+        ))
     }
 
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -462,12 +483,14 @@ fn validate_quota_claim(claim: &LeaseQuotaClaim<'_>) -> Result<()> {
 
 impl SqliteStore {
     /// Non-mutating read-only check of whether a quota/spend claim would currently succeed.
+    /// Reads totals and rolling events inside one SQLite snapshot transaction.
     pub fn check_lease_quota(&self, claim: &LeaseQuotaClaim<'_>) -> Result<()> {
         validate_quota_claim(claim)?;
         let now_ms = claim.now.timestamp_millis();
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(storage_error)?;
 
-        let existing_totals: Option<(i64, i64, i64)> = conn
+        let existing_totals: Option<(i64, i64, i64)> = tx
             .query_row(
                 "SELECT total_calls, total_spend_cents, max_used_at_ms
                  FROM lease_usage_totals
@@ -496,7 +519,7 @@ impl SqliteStore {
         if let Some((win_limit, win_secs)) = claim.window {
             let win_ms = i64::try_from(win_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
             let cutoff_ms = effective_now_ms.saturating_sub(win_ms);
-            let win_count_i64: i64 = conn
+            let win_count_i64: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM lease_usage_events
                      WHERE lease_id = ?1 AND operation = ?2 AND used_at_ms > ?3",

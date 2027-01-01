@@ -117,8 +117,11 @@ fn validate_spec(spec: &LeaseSpec) -> Result<(), LeaseError> {
     if spec.lease_id.trim().is_empty()
         || spec.principal.trim().is_empty()
         || spec.policy_version.trim().is_empty()
+        || spec.lease_id.chars().any(char::is_control)
+        || spec.principal.chars().any(char::is_control)
+        || spec.policy_version.chars().any(char::is_control)
     {
-        return Err(LeaseError::InvalidLease("empty metadata field"));
+        return Err(LeaseError::InvalidLease("empty or invalid metadata field"));
     }
     if spec.expires_at <= spec.issued_at {
         return Err(LeaseError::InvalidLease("expires_at must be after issued_at"));
@@ -128,8 +131,21 @@ fn validate_spec(spec: &LeaseSpec) -> Result<(), LeaseError> {
     }
     let mut ops = BTreeSet::new();
     for rule in &spec.rules {
-        if rule.operation.trim().is_empty() || rule.resources.is_empty() || rule.max_calls == 0 {
+        if rule.operation.trim().is_empty()
+            || rule.operation.chars().any(char::is_control)
+            || rule.resources.is_empty()
+            || rule.max_calls == 0
+        {
             return Err(LeaseError::InvalidLease("invalid operation rule"));
+        }
+        let mut seen_res = BTreeSet::new();
+        for res in &rule.resources {
+            if res.trim().is_empty()
+                || res.chars().any(char::is_control)
+                || !seen_res.insert(res.as_str())
+            {
+                return Err(LeaseError::InvalidLease("invalid or duplicate resource"));
+            }
         }
         if let Some(w) = rule.max_calls_per_window {
             validate_window(w)?;
@@ -322,6 +338,9 @@ impl SignedLease {
         root_holder_verifying_key: &VerifyingKey,
     ) -> Result<Self, LeaseError> {
         validate_spec(&spec)?;
+        if owner_signing_key.verifying_key().is_weak() || root_holder_verifying_key.is_weak() {
+            return Err(LeaseError::InvalidSignature);
+        }
         let issuer_pubkey_b64 = encoding::public_key(&owner_signing_key.verifying_key());
         let root_holder_pubkey_b64 = encoding::public_key(root_holder_verifying_key);
         let msg = root_signing_bytes(&spec, &issuer_pubkey_b64, &root_holder_pubkey_b64);
@@ -341,6 +360,9 @@ impl SignedLease {
         next_holder_verifying_key: &VerifyingKey,
         params: AttenuationParams,
     ) -> Result<Self, LeaseError> {
+        if attenuator_signing_key.verifying_key().is_weak() || next_holder_verifying_key.is_weak() {
+            return Err(LeaseError::InvalidSignature);
+        }
         let expected_holder_b64 = self
             .attenuations
             .last()
@@ -395,6 +417,9 @@ impl SignedLease {
         now: DateTime<Utc>,
     ) -> Result<EffectiveLease, LeaseError> {
         validate_spec(&self.spec)?;
+        if trusted_owner_verifying_key.is_weak() {
+            return Err(LeaseError::InvalidSignature);
+        }
         let expected_owner_b64 = encoding::public_key(trusted_owner_verifying_key);
         if self.issuer_pubkey_b64 != expected_owner_b64 {
             return Err(LeaseError::InvalidSignature);

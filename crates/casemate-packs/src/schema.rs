@@ -162,8 +162,17 @@ impl CapabilityPack {
         }
         let mut ids = HashSet::new();
         for op in &self.operations {
-            if op.id.trim().is_empty() || op.id.contains('*') || op.method.contains('*')
-                || op.allowed_params.iter().any(|p| p.contains('*'))
+            if op.id.trim().is_empty()
+                || op.id.contains('*')
+                || !matches!(
+                    op.method.as_str(),
+                    "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+                )
+                || op.allowed_params.iter().any(|p| {
+                    p.is_empty()
+                        || p.contains('*')
+                        || p.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
             {
                 return Err(PackError::InvalidPack("expected explicit operations and parameters"));
             }
@@ -179,9 +188,7 @@ impl CapabilityPack {
             if !op.denied_by_default && op.response_projection.is_empty() {
                 return Err(PackError::InvalidProjection);
             }
-            for path in &op.response_projection {
-                projection_path(path)?;
-            }
+            crate::projector::validate_projection_paths(&op.response_projection)?;
             for qp in &op.query_params {
                 if qp.is_empty()
                     || qp == "body"
