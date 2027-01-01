@@ -207,6 +207,24 @@ impl QuotaGate for StoreQuotaGate {
                 _ => McpError::OperationDenied("durable quota check failed".into()),
             })
     }
+
+    fn check_available(&self, req: &QuotaClaimRequest<'_>) -> Result<(), McpError> {
+        self.store
+            .check_lease_quota(&LeaseQuotaClaim {
+                lease_id: req.lease_id,
+                operation: req.operation,
+                resource: req.resource,
+                max_calls: req.max_calls,
+                window: req.max_calls_per_window.map(|w| (w.limit, w.window_secs)),
+                max_spend_cents: req.max_spend_cents,
+                spend_cents: req.spend_cents,
+                now: req.now,
+            })
+            .map_err(|err| match err {
+                BulkheadError::QuotaExceeded(msg) => McpError::QuotaExceeded(msg),
+                _ => McpError::OperationDenied("durable quota check failed".into()),
+            })
+    }
 }
 
 fn load_pack(pack_arg: &str) -> Result<CapabilityPack> {
@@ -690,6 +708,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                         let p_tenant = rec.meta.tenant.clone();
                         let p_vault = rec.meta.vault.clone();
                         let p_name = rec.meta.name.clone();
+                        let expected_version = Arc::new(AtomicU64::new(rec.meta.version));
                         let persist_fn: OAuth2PersistFn = Box::new(move |new_json: &SecretString| {
                             let current = persist_store
                                 .get_secret_record(&p_tenant, &p_vault, &p_name)
@@ -698,7 +717,13 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                                         "failed to load oauth2 secret for rotation".into(),
                                     )
                                 })?;
-                            let next_version = current.meta.version.saturating_add(1);
+                            let expected = expected_version.load(Ordering::Acquire);
+                            if current.meta.version != expected {
+                                return Err(McpError::OperationDenied(
+                                    "vault oauth2 secret was concurrently replaced".into(),
+                                ));
+                            }
+                            let next_version = expected.saturating_add(1);
                             let plain = SecretBytes::new(new_json.as_bytes().to_vec());
                             let next_owner = SecretOwner {
                                 tenant: &p_tenant,
@@ -727,6 +752,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                                     "failed to persist rotated oauth2 secret".into(),
                                 )
                             })?;
+                            expected_version.store(next_version, Ordering::Release);
                             Ok(())
                         });
                         let mgr = Arc::new(OAuth2CredentialManager::new(

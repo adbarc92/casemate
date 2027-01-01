@@ -413,6 +413,138 @@ async fn stepup_approval_preflight_multipart_and_replay_protection_e2e() {
     )
     .unwrap();
     assert_eq!(replay_reply["error"]["code"], -32001);
+
+    // 9. Verify `tools/preflight` reflects durable SQLite quota exhaustion across process respawns!
+    let capped_spec = LeaseSpec {
+        lease_id: "lease-v25-preflight-quota".into(),
+        principal: "deploy-agent".into(),
+        issued_at: now - Duration::seconds(5),
+        expires_at: now + Duration::hours(1),
+        policy_version: "2.5".into(),
+        contract: CustodyContract::Brokered,
+        delegable: false,
+        max_delegation_depth: 0,
+        rules: vec![OperationRule {
+            operation: "cloudflare.workers.scripts.list".into(),
+            resources: vec!["cf-account:acc123".into()],
+            max_calls: 1,
+            step_up: false,
+            risk_class: RiskClass::ReadOnly,
+            max_calls_per_window: Some(bulkhead_lease::CallWindowQuota {
+                limit: 1,
+                window_secs: 3600,
+            }),
+            max_spend_cents: None,
+        }],
+    };
+    let capped_lease =
+        SignedLease::issue_root(capped_spec, &owner_sk, &holder_sk.verifying_key()).unwrap();
+    let capped_lease_path = tmp.path().join("capped.lease.json");
+    fs::write(
+        &capped_lease_path,
+        serde_json::to_string_pretty(&capped_lease).unwrap(),
+    )
+    .unwrap();
+
+    let list_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let list_addr = list_listener.local_addr().unwrap();
+    let list_srv = tokio::spawn(async move {
+        let (stream, _) = list_listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            reader.read_line(&mut head).await.unwrap();
+        }
+        let body = json!({"success": true, "result": []}).to_string();
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        reader.get_mut().write_all(http.as_bytes()).await.unwrap();
+    });
+
+    let list_call = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "cloudflare.workers.scripts.list",
+            "arguments": {"resource": "cf-account:acc123"}
+        }
+    });
+    let list_preflight = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/preflight",
+        "params": {
+            "name": "cloudflare.workers.scripts.list",
+            "arguments": {"resource": "cf-account:acc123"}
+        }
+    });
+    // Process 1 consumes the 1/1 durable quota.
+    let p1 = run_bulkhead(
+        &db,
+        &keys_dir,
+        &[
+            "mcp",
+            "serve",
+            "--pack",
+            pack_path.to_str().unwrap(),
+            "--lease",
+            capped_lease_path.to_str().unwrap(),
+            "--owner-pubkey-file",
+            owner_pub_path.to_str().unwrap(),
+            "--daemon-key",
+            daemon_key_path.to_str().unwrap(),
+            "--secret",
+            "CF_DEPLOY_TOKEN",
+            "--tenant",
+            "acme",
+            "--vault",
+            "prod",
+            "--loopback-override",
+            &format!("http://{list_addr}"),
+        ],
+        Some(format!("{list_call}\n").as_bytes()),
+    );
+    assert!(p1.status.success());
+    tokio::time::timeout(std::time::Duration::from_secs(5), list_srv)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Process 2 (fresh in-memory evaluator!) runs tools/preflight -> must detect durable quota_exceeded!
+    let p2 = run_bulkhead(
+        &db,
+        &keys_dir,
+        &[
+            "mcp",
+            "serve",
+            "--pack",
+            pack_path.to_str().unwrap(),
+            "--lease",
+            capped_lease_path.to_str().unwrap(),
+            "--owner-pubkey-file",
+            owner_pub_path.to_str().unwrap(),
+            "--daemon-key",
+            daemon_key_path.to_str().unwrap(),
+            "--secret",
+            "CF_DEPLOY_TOKEN",
+            "--tenant",
+            "acme",
+            "--vault",
+            "prod",
+            "--loopback-override",
+            "http://127.0.0.1:19999",
+        ],
+        Some(format!("{list_preflight}\n").as_bytes()),
+    );
+    assert!(p2.status.success());
+    let p2_reply: Value =
+        serde_json::from_str(String::from_utf8(p2.stdout).unwrap().trim()).unwrap();
+    assert_eq!(p2_reply["result"]["allowed"], false);
+    assert_eq!(p2_reply["result"]["denial_code"], "quota_exceeded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

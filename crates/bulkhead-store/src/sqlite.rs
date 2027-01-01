@@ -426,39 +426,113 @@ pub struct LeaseQuotaUsage {
 
 const MAX_QUOTA_WINDOW_SECS: u64 = 365 * 24 * 3600;
 
-impl SqliteStore {
-    pub fn claim_lease_quota(&self, claim: &LeaseQuotaClaim<'_>) -> Result<LeaseQuotaUsage> {
-        if claim.lease_id.trim().is_empty()
-            || claim.operation.trim().is_empty()
-            || claim.resource.trim().is_empty()
-        {
+fn validate_quota_claim(claim: &LeaseQuotaClaim<'_>) -> Result<()> {
+    if claim.lease_id.trim().is_empty()
+        || claim.operation.trim().is_empty()
+        || claim.resource.trim().is_empty()
+    {
+        return Err(BulkheadError::InvalidInput(
+            "lease quota claim identifiers must not be empty".into(),
+        ));
+    }
+    if claim.max_calls == 0 {
+        return Err(BulkheadError::InvalidInput("max_calls must be > 0".into()));
+    }
+    if claim.spend_cents > i64::MAX as u64 {
+        return Err(BulkheadError::QuotaExceeded(
+            "spend_cents exceeds maximum representable bound".into(),
+        ));
+    }
+    if let Some(max_spend) = claim.max_spend_cents {
+        if max_spend == 0 || max_spend > i64::MAX as u64 {
             return Err(BulkheadError::InvalidInput(
-                "lease quota claim identifiers must not be empty".into(),
+                "max_spend_cents must be in 1..=i64::MAX".into(),
             ));
         }
-        if claim.max_calls == 0 {
-            return Err(BulkheadError::InvalidInput("max_calls must be > 0".into()));
+    }
+    if let Some((limit, secs)) = claim.window {
+        if limit == 0 || secs == 0 || secs > MAX_QUOTA_WINDOW_SECS {
+            return Err(BulkheadError::InvalidInput(
+                "rolling quota window limit and window_secs must be valid non-zero values".into(),
+            ));
         }
-        if claim.spend_cents > i64::MAX as u64 {
+    }
+    Ok(())
+}
+
+impl SqliteStore {
+    /// Non-mutating read-only check of whether a quota/spend claim would currently succeed.
+    pub fn check_lease_quota(&self, claim: &LeaseQuotaClaim<'_>) -> Result<()> {
+        validate_quota_claim(claim)?;
+        let now_ms = claim.now.timestamp_millis();
+        let conn = self.lock()?;
+
+        let existing_totals: Option<(i64, i64, i64)> = conn
+            .query_row(
+                "SELECT total_calls, total_spend_cents, max_used_at_ms
+                 FROM lease_usage_totals
+                 WHERE lease_id = ?1 AND operation = ?2",
+                params![claim.lease_id, claim.operation],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let (total_calls, total_spend, max_used_ms) = match existing_totals {
+            Some((c, s, m)) => (
+                u64::try_from(c).map_err(storage_error)?,
+                u64::try_from(s).map_err(storage_error)?,
+                Some(m),
+            ),
+            None => (0, 0, None),
+        };
+        let effective_now_ms = max_used_ms.map_or(now_ms, |m| now_ms.max(m));
+
+        if total_calls >= u64::from(claim.max_calls) {
+            return Err(BulkheadError::QuotaExceeded(format!(
+                "lifetime call quota exhausted for '{}' ({}/{})",
+                claim.operation, total_calls, claim.max_calls
+            )));
+        }
+        if let Some((win_limit, win_secs)) = claim.window {
+            let win_ms = i64::try_from(win_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            let cutoff_ms = effective_now_ms.saturating_sub(win_ms);
+            let win_count_i64: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lease_usage_events
+                     WHERE lease_id = ?1 AND operation = ?2 AND used_at_ms > ?3",
+                    params![claim.lease_id, claim.operation, cutoff_ms],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            let win_count = u64::try_from(win_count_i64).map_err(storage_error)?;
+            if win_count >= u64::from(win_limit) {
+                return Err(BulkheadError::QuotaExceeded(format!(
+                    "rolling window quota exhausted for '{}' ({}/{} in {}s)",
+                    claim.operation, win_count, win_limit, win_secs
+                )));
+            }
+        }
+        let next_spend = total_spend
+            .checked_add(claim.spend_cents)
+            .ok_or_else(|| BulkheadError::QuotaExceeded("cumulative spend overflow".into()))?;
+        if next_spend > i64::MAX as u64 {
             return Err(BulkheadError::QuotaExceeded(
-                "spend_cents exceeds maximum representable bound".into(),
+                "cumulative spend exceeds storage limit".into(),
             ));
         }
         if let Some(max_spend) = claim.max_spend_cents {
-            if max_spend == 0 || max_spend > i64::MAX as u64 {
-                return Err(BulkheadError::InvalidInput(
-                    "max_spend_cents must be in 1..=i64::MAX".into(),
-                ));
+            if next_spend > max_spend {
+                return Err(BulkheadError::QuotaExceeded(format!(
+                    "cumulative spend ceiling exceeded for '{}' ({} > {} cents)",
+                    claim.operation, next_spend, max_spend
+                )));
             }
         }
-        if let Some((limit, secs)) = claim.window {
-            if limit == 0 || secs == 0 || secs > MAX_QUOTA_WINDOW_SECS {
-                return Err(BulkheadError::InvalidInput(
-                    "rolling quota window limit and window_secs must be valid non-zero values"
-                        .into(),
-                ));
-            }
-        }
+        Ok(())
+    }
+
+    pub fn claim_lease_quota(&self, claim: &LeaseQuotaClaim<'_>) -> Result<LeaseQuotaUsage> {
+        validate_quota_claim(claim)?;
 
         let now_ms = claim.now.timestamp_millis();
         let mut conn = self.lock()?;

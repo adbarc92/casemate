@@ -38,6 +38,10 @@ pub struct QuotaClaimRequest<'a> {
 /// Durable cross-process quota and spend ledger gate.
 pub trait QuotaGate {
     fn claim(&self, req: &QuotaClaimRequest<'_>) -> Result<(), McpError>;
+    /// Non-mutating check used by `tools/preflight` to verify durable quota availability.
+    fn check_available(&self, _req: &QuotaClaimRequest<'_>) -> Result<(), McpError> {
+        Ok(())
+    }
 }
 
 pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
@@ -221,6 +225,21 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
             Err(bulkhead_lease::LeaseError::NotYetValid) => return deny("lease_not_yet_valid"),
             Err(_) => return deny("lease_denied"),
         };
+        if let Some(gate) = &self.quota_gate {
+            let check_req = QuotaClaimRequest {
+                lease_id: &spec.lease_id,
+                operation: name,
+                resource,
+                max_calls: rule.max_calls,
+                max_calls_per_window: rule.max_calls_per_window,
+                max_spend_cents: rule.max_spend_cents,
+                spend_cents,
+                now,
+            };
+            if gate.check_available(&check_req).is_err() {
+                return deny("quota_exceeded");
+            }
+        }
         if op.step_up || matches!(auth, AuthDecision::RequireStepUp { .. }) {
             let bytes = canonical_json_bytes(&json!({
                 "lease_id": spec.lease_id,
