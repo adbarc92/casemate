@@ -331,9 +331,8 @@ impl FileDirStepUpApprover {
                                 error = %e,
                                 claimed = %self.claimed.display(),
                                 original = %self.original.display(),
-                                "failed to restore transiently unreadable step-up approval"
+                                "failed to restore transiently unreadable step-up approval; preserving claimed file"
                             );
-                            let _ = fs::remove_file(&self.claimed);
                         }
                     }
                     return;
