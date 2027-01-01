@@ -541,6 +541,33 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
             );
         }
     }
+    let mut lock_name = out
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid key output path {}", out.display()))?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = out.with_file_name(lock_name);
+    if let Some(pub_path) = pub_out {
+        ensure!(
+            !same_destination(&lock_path, pub_path)?,
+            "refusing to write public key to lockfile path: {}",
+            lock_path.display()
+        );
+    }
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("cannot open key generation lock {}", lock_path.display()))?;
+    lock_file.try_lock().map_err(|_| {
+        anyhow!(
+            "another key generate process holds lock {}",
+            lock_path.display()
+        )
+    })?;
+
     let out_existed_before = fs::symlink_metadata(out).is_ok();
     let key = SigningKey::generate(&mut OsRng);
     let secret_b64 = SecretString::new(STANDARD.encode(key.as_bytes()));
@@ -561,12 +588,16 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
             tmp.write_all(pubkey_b64.as_bytes())?;
             tmp.as_file().sync_all()?;
             let backup = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
-                let old_bytes =
-                    fs::read(pub_path).with_context(|| format!("cannot read {}", pub_path.display()))?;
+                let orig_perms = fs::metadata(pub_path)
+                    .with_context(|| format!("cannot inspect {}", pub_path.display()))?
+                    .permissions();
+                let old_bytes = fs::read(pub_path)
+                    .with_context(|| format!("cannot read {}", pub_path.display()))?;
                 let mut bak = NamedTempFile::new_in(pub_dir).with_context(|| {
                     format!("cannot stage public key rollback backup in {}", pub_dir.display())
                 })?;
                 bak.write_all(&old_bytes)?;
+                bak.as_file().set_permissions(orig_perms)?;
                 bak.as_file().sync_all()?;
                 Some(bak)
             } else {
