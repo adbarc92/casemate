@@ -520,18 +520,55 @@ fn same_destination(a: &Path, b: &Path) -> Result<bool> {
     Ok(dir_a == dir_b && name_a.to_lowercase() == name_b.to_lowercase())
 }
 
+fn lock_path_for(path: &Path) -> Result<std::path::PathBuf> {
+    let mut lock_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid key output path {}", path.display()))?
+        .to_os_string();
+    lock_name.push(".lock");
+    Ok(path.with_file_name(lock_name))
+}
+
+fn acquire_key_locks(paths: &[&Path]) -> Result<Vec<fs::File>> {
+    let mut lock_paths: Vec<std::path::PathBuf> = paths
+        .iter()
+        .map(|p| lock_path_for(p))
+        .collect::<Result<Vec<_>>>()?;
+    lock_paths.sort();
+    let mut guards = Vec::with_capacity(lock_paths.len());
+    for lp in lock_paths {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lp)
+            .with_context(|| format!("cannot open key generation lock {}", lp.display()))?;
+        f.try_lock()
+            .map_err(|_| anyhow!("another key generate process holds lock {}", lp.display()))?;
+        guards.push(f);
+    }
+    Ok(guards)
+}
+
 pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+    let out_lock = lock_path_for(out)?;
     if let Some(pub_path) = pub_out {
         if let Some(parent) = pub_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
+        let pub_lock = lock_path_for(pub_path)?;
         ensure!(
             !same_destination(out, pub_path)?,
             "refusing to write private and public key to the same path: {}",
             out.display()
+        );
+        ensure!(
+            !same_destination(&out_lock, pub_path)? && !same_destination(&pub_lock, out)?,
+            "refusing to write key to a lockfile path"
         );
         if let Ok(meta) = fs::symlink_metadata(pub_path) {
             ensure!(
@@ -539,34 +576,19 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
                 "refusing to overwrite {}",
                 pub_path.display()
             );
+            ensure!(
+                !meta.permissions().readonly(),
+                "refusing to overwrite read-only {}",
+                pub_path.display()
+            );
         }
     }
-    let mut lock_name = out
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid key output path {}", out.display()))?
-        .to_os_string();
-    lock_name.push(".lock");
-    let lock_path = out.with_file_name(lock_name);
-    if let Some(pub_path) = pub_out {
-        ensure!(
-            !same_destination(&lock_path, pub_path)?,
-            "refusing to write public key to lockfile path: {}",
-            lock_path.display()
-        );
-    }
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("cannot open key generation lock {}", lock_path.display()))?;
-    lock_file.try_lock().map_err(|_| {
-        anyhow!(
-            "another key generate process holds lock {}",
-            lock_path.display()
-        )
-    })?;
+
+    let lock_targets: Vec<&Path> = match pub_out {
+        Some(pub_path) => vec![out, pub_path],
+        None => vec![out],
+    };
+    let _locks = acquire_key_locks(&lock_targets)?;
 
     let out_existed_before = fs::symlink_metadata(out).is_ok();
     let key = SigningKey::generate(&mut OsRng);
@@ -574,8 +596,7 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
     let pubkey_b64 = STANDARD.encode(key.verifying_key().as_bytes());
     let key_id = key_id_for_verifying_key(&key.verifying_key());
 
-    // Stage both private and public key files (plus an atomic rollback backup of any existing
-    // public key) before replacing either destination.
+    // Stage both private and public key files before replacing either destination.
     let staged = stage(out, force)?;
     let staged_pub = match pub_out {
         Some(pub_path) => {
@@ -586,73 +607,83 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
             let mut tmp = NamedTempFile::new_in(pub_dir)
                 .with_context(|| format!("cannot stage public key in {}", pub_dir.display()))?;
             tmp.write_all(pubkey_b64.as_bytes())?;
-            tmp.as_file().sync_all()?;
-            let backup = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
-                let orig_perms = fs::metadata(pub_path)
-                    .with_context(|| format!("cannot inspect {}", pub_path.display()))?
-                    .permissions();
-                let old_bytes = fs::read(pub_path)
-                    .with_context(|| format!("cannot read {}", pub_path.display()))?;
-                let mut bak = NamedTempFile::new_in(pub_dir).with_context(|| {
-                    format!("cannot stage public key rollback backup in {}", pub_dir.display())
-                })?;
-                bak.write_all(&old_bytes)?;
-                bak.as_file().set_permissions(orig_perms)?;
-                bak.as_file().sync_all()?;
-                Some(bak)
+            if let Ok(meta) = fs::symlink_metadata(pub_path) {
+                if meta.is_file() {
+                    tmp.as_file().set_permissions(meta.permissions())?;
+                }
             } else {
-                None
-            };
-            Some((pub_path, tmp, backup))
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tmp.as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o644))?;
+                }
+            }
+            tmp.as_file().sync_all()?;
+            Some((pub_path, pub_dir.to_path_buf(), tmp))
         }
         None => None,
     };
 
-    let restore_pub = |pub_path: &Path, backup: Option<NamedTempFile>| -> Result<()> {
-        match backup {
-            Some(bak) => {
-                bak.persist(pub_path)
-                    .with_context(|| format!("cannot restore {}", pub_path.display()))?;
-                Ok(())
-            }
-            None => fs::remove_file(pub_path)
-                .with_context(|| format!("cannot remove newly published {}", pub_path.display())),
-        }
-    };
-
-    // Publish the public key first so a public-key write failure never destroys an existing
-    // private key; if private publication subsequently fails, atomically restore the public key.
-    let prev_pub = if let Some((pub_path, tmp, backup)) = staged_pub {
-        if force {
-            tmp.persist(pub_path)
+    // Publish the public key first: when rotating an existing file, rename the original file
+    // aside so rollback restores the exact original file (bytes, Unix mode, and Windows NTFS ACL).
+    let prev_pub = if let Some((pub_path, pub_dir, tmp)) = staged_pub {
+        let backup_path = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
+            let bak = pub_dir.join(format!(".bulkhead-pub-bak-{}.tmp", uuid::Uuid::new_v4()));
+            fs::rename(pub_path, &bak).with_context(|| {
+                format!("cannot stage rollback backup of {}", pub_path.display())
+            })?;
+            Some(bak)
         } else {
-            tmp.persist_noclobber(pub_path)
+            None
+        };
+        if let Err(pub_err) = tmp.persist_noclobber(pub_path) {
+            let mut err =
+                anyhow::Error::from(pub_err).context(format!("cannot publish {}", pub_path.display()));
+            if let Some(bak) = backup_path {
+                if let Err(rb_err) = fs::rename(&bak, pub_path) {
+                    err = err.context(format!("public key rollback also failed: {rb_err}"));
+                }
+            }
+            return Err(err);
         }
-        .with_context(|| format!("cannot publish {}", pub_path.display()))?;
         // Final filesystem-level equivalence guard (catches exotic Unicode NFC/NFD aliases).
         if !out_existed_before && fs::symlink_metadata(out).is_ok() {
-            let rb = restore_pub(pub_path, backup);
             let mut err = anyhow!(
                 "refusing to write private and public key to equivalent path: {}",
                 out.display()
             );
-            if let Err(rb_err) = rb {
-                err = err.context(format!("public key rollback also failed: {rb_err:#}"));
+            let rm_res = fs::remove_file(pub_path);
+            let rb_res = match &backup_path {
+                Some(bak) => fs::rename(bak, pub_path),
+                None => Ok(()),
+            };
+            if let Err(e) = rm_res.and(rb_res) {
+                err = err.context(format!("public key rollback also failed: {e}"));
             }
             return Err(err);
         }
-        Some((pub_path, backup))
+        Some((pub_path, backup_path))
     } else {
         None
     };
 
     if let Err(err) = publish(staged, out, secret_b64.as_bytes(), force) {
-        if let Some((pub_path, backup)) = prev_pub {
-            if let Err(rb_err) = restore_pub(pub_path, backup) {
-                return Err(err.context(format!("public key rollback also failed: {rb_err:#}")));
+        if let Some((pub_path, backup_path)) = prev_pub {
+            let rm_res = fs::remove_file(pub_path);
+            let rb_res = match &backup_path {
+                Some(bak) => fs::rename(bak, pub_path),
+                None => Ok(()),
+            };
+            if let Err(rb_err) = rm_res.and(rb_res) {
+                return Err(err.context(format!("public key rollback also failed: {rb_err}")));
             }
         }
         return Err(err);
+    }
+
+    if let Some((_, Some(bak))) = prev_pub {
+        let _ = fs::remove_file(bak);
     }
 
     let mut payload = json!({
