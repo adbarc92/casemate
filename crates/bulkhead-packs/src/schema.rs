@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 use url::Url;
 
@@ -50,6 +50,18 @@ pub enum AuthPlacement {
     BasicAuth,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BodyEncoding {
+    #[default]
+    Json,
+    FormUrlEncoded,
+    RawText,
+}
+
+fn is_default_body_encoding(enc: &BodyEncoding) -> bool {
+    *enc == BodyEncoding::Json
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackOperation {
@@ -62,6 +74,20 @@ pub struct PackOperation {
     pub allowed_params: Vec<String>,
     pub response_projection: Vec<String>,
     pub deny_capability_urls: bool,
+    #[serde(default, skip_serializing_if = "is_default_body_encoding")]
+    pub body_encoding: BodyEncoding,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_template: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_prefixes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_body_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_body: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,9 +150,118 @@ impl CapabilityPack {
             for path in &op.response_projection {
                 projection_path(path)?;
             }
+            for qp in &op.query_params {
+                if qp.is_empty()
+                    || qp == "body"
+                    || qp.contains('*')
+                    || qp.chars().any(char::is_control)
+                    || !op.allowed_params.iter().any(|p| p == qp)
+                {
+                    return Err(PackError::InvalidPack("invalid query_params entry"));
+                }
+            }
+            for (arg, header) in &op.header_params {
+                if arg.is_empty()
+                    || arg == "body"
+                    || !op.allowed_params.iter().any(|p| p == arg)
+                    || op.query_params.iter().any(|q| q == arg)
+                {
+                    return Err(PackError::InvalidPack("invalid header_params key"));
+                }
+                if header.is_empty()
+                    || !header.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || is_forbidden_param_header(header)
+                {
+                    return Err(PackError::InvalidPack("forbidden or invalid header_params header"));
+                }
+            }
+            if let Some(tmpl) = &op.resource_template {
+                validate_resource_template(tmpl)?;
+            }
+            for (param, prefix) in &op.param_prefixes {
+                if !op.allowed_params.iter().any(|p| p == param)
+                    || prefix.is_empty()
+                    || prefix.contains("..")
+                    || prefix.contains('*')
+                    || prefix.chars().any(char::is_control)
+                {
+                    return Err(PackError::InvalidPack("invalid param_prefixes entry"));
+                }
+            }
+            if op.body_encoding == BodyEncoding::RawText
+                && (!op.allowed_body_fields.is_empty() || !op.pinned_body.is_empty())
+            {
+                return Err(PackError::InvalidPack(
+                    "RawText body_encoding cannot be combined with allowed_body_fields or pinned_body",
+                ));
+            }
+            for field in &op.allowed_body_fields {
+                if field.is_empty()
+                    || field.contains('*')
+                    || field.chars().any(char::is_control)
+                {
+                    return Err(PackError::InvalidPack("invalid allowed_body_fields entry"));
+                }
+            }
+            for field in op.pinned_body.keys() {
+                if field.is_empty()
+                    || field.contains('*')
+                    || field.chars().any(char::is_control)
+                {
+                    return Err(PackError::InvalidPack("invalid pinned_body key"));
+                }
+            }
         }
         Ok(())
     }
+}
+
+pub fn is_forbidden_param_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "host"
+            | "content-type"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "accept-encoding"
+            | "user-agent"
+            | "proxy-authorization"
+            | "cookie"
+    )
+}
+
+fn validate_resource_template(tmpl: &str) -> Result<(), PackError> {
+    if tmpl.is_empty()
+        || tmpl.contains('*')
+        || tmpl.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(PackError::InvalidPack("invalid resource_template"));
+    }
+    let mut rest = tmpl;
+    let mut seen = HashSet::new();
+    let mut prev_ended_with_var = false;
+    while let Some((literal, tail)) = rest.split_once('{') {
+        if literal.contains('}') || (prev_ended_with_var && literal.is_empty()) {
+            return Err(PackError::InvalidPack("invalid resource_template"));
+        }
+        let (name, next) = tail
+            .split_once('}')
+            .ok_or(PackError::InvalidPack("invalid resource_template"))?;
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !seen.insert(name)
+        {
+            return Err(PackError::InvalidPack("invalid resource_template"));
+        }
+        prev_ended_with_var = true;
+        rest = next;
+    }
+    if rest.contains('}') || seen.is_empty() {
+        return Err(PackError::InvalidPack("invalid resource_template"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_origin(origin: &str) -> Result<(), PackError> {

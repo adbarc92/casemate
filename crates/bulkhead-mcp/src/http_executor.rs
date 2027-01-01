@@ -6,10 +6,13 @@ use bulkhead_core::{
     parse_json_no_duplicates, CanonicalHost, CanonicalPath, HostPattern, SecretString,
 };
 use bulkhead_guard::{resolve_and_validate, EgressPolicy};
-use bulkhead_packs::{AuthPlacement, PackOperation};
-use reqwest::header::{HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING};
+use bulkhead_packs::{is_forbidden_param_header, AuthPlacement, BodyEncoding, PackOperation};
+use reqwest::header::{
+    HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
+};
 use reqwest::{Client, Method, Url};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub struct HttpPackExecutor {
@@ -159,8 +162,20 @@ impl HttpPackExecutor {
         Ok((name, value))
     }
 
-    async fn send(&self, method: Method, url: Url, args: &Value) -> Result<Value, McpError> {
+    async fn send(
+        &self,
+        op: &PackOperation,
+        method: Method,
+        url: Url,
+        args: &Value,
+    ) -> Result<Value, McpError> {
         let (name, value) = self.auth_header()?;
+        let extra_headers = build_param_headers(op, args)?;
+        let prepared_body = if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+            prepare_request_body(op, args)?
+        } else {
+            None
+        };
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -186,14 +201,28 @@ impl HttpPackExecutor {
         }
 
         let client = builder.build().map_err(upstream_error)?;
-        let with_body = matches!(method, Method::POST | Method::PUT | Method::PATCH);
         let mut request = client
             .request(method, url)
             .header(ACCEPT_ENCODING, "identity")
             .header(name, value);
-        if with_body {
-            if let Some(body) = args.get("body") {
-                request = request.json(body);
+        for (hname, hval) in extra_headers {
+            request = request.header(hname, hval);
+        }
+        if let Some(body) = prepared_body {
+            match body {
+                EncodedBody::Json(val) => {
+                    request = request.json(&val);
+                }
+                EncodedBody::FormUrlEncoded(encoded) => {
+                    request = request
+                        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(encoded);
+                }
+                EncodedBody::RawText(text) => {
+                    request = request
+                        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .body(text);
+                }
             }
         }
         let mut response = request.send().await.map_err(upstream_error)?;
@@ -221,42 +250,326 @@ impl HttpPackExecutor {
     }
 }
 
-fn operation_path(op: &PackOperation, resource: &str, args: &Value) -> Result<String, McpError> {
-    if !op.id.starts_with("github.") {
-        return render_path_template(&op.path_template, args);
+enum EncodedBody {
+    Json(Value),
+    FormUrlEncoded(String),
+    RawText(String),
+}
+
+fn validate_path_segment_value(s: &str) -> Result<(), McpError> {
+    if s.is_empty()
+        || s.chars().count() > 256
+        || s.contains("..")
+        || s.contains(['/', '\\', '%', '?', '#', '@', '{', '}'])
+        || s.chars().any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(invalid_path());
     }
-    // GitHub callers can omit owner/repo. Bind both to the authorized resource.
-    let (owner, repo) = resource
-        .strip_prefix("repo:")
-        .unwrap_or(resource)
-        .split_once('/')
-        .ok_or_else(invalid_path)?;
-    for (key, expected) in [("owner", owner), ("repo", repo)] {
-        if args.get(key).is_some_and(|v| v.as_str() != Some(expected)) {
-            return Err(McpError::OperationDenied("repository mismatch".into()));
+    Ok(())
+}
+
+pub(crate) fn extract_resource_bindings(
+    template: &str,
+    resource: &str,
+) -> Result<BTreeMap<String, String>, McpError> {
+    let mut literals: Vec<&str> = Vec::new();
+    let mut vars: Vec<&str> = Vec::new();
+    let mut rest = template;
+    while let Some((lit, tail)) = rest.split_once('{') {
+        let (var, next) = tail.split_once('}').ok_or_else(invalid_path)?;
+        if lit.contains('}') || var.is_empty() {
+            return Err(invalid_path());
+        }
+        literals.push(lit);
+        vars.push(var);
+        rest = next;
+    }
+    if rest.contains('}') || vars.is_empty() {
+        return Err(invalid_path());
+    }
+    literals.push(rest);
+
+    let mut rem = resource.strip_prefix(literals[0]).ok_or_else(invalid_path)?;
+    let mut bindings = BTreeMap::new();
+    for (idx, var) in vars.iter().enumerate() {
+        let next_lit = literals[idx + 1];
+        let val = if idx + 1 == vars.len() {
+            if next_lit.is_empty() {
+                let v = rem;
+                rem = "";
+                v
+            } else {
+                let v = rem.strip_suffix(next_lit).ok_or_else(invalid_path)?;
+                rem = "";
+                v
+            }
+        } else {
+            let (v, after) = rem.split_once(next_lit).ok_or_else(invalid_path)?;
+            rem = after;
+            v
+        };
+        validate_path_segment_value(val)?;
+        bindings.insert((*var).to_owned(), val.to_owned());
+    }
+    if !rem.is_empty() {
+        return Err(invalid_path());
+    }
+    Ok(bindings)
+}
+
+pub(crate) fn enforce_resource_and_prefixes(
+    op: &PackOperation,
+    resource: &str,
+    args: &Value,
+) -> Result<BTreeMap<String, Value>, McpError> {
+    let mut bound = BTreeMap::new();
+    if let Some(tmpl) = op.resource_template.as_deref() {
+        let extracted = extract_resource_bindings(tmpl, resource)?;
+        for (key, expected) in extracted {
+            if args
+                .get(&key)
+                .is_some_and(|v| v.as_str() != Some(expected.as_str()))
+            {
+                return Err(McpError::OperationDenied("resource mismatch".into()));
+            }
+            bound.insert(key, Value::String(expected));
+        }
+    } else if op.id.starts_with("github.") {
+        let (owner, repo) = resource
+            .strip_prefix("repo:")
+            .unwrap_or(resource)
+            .split_once('/')
+            .ok_or_else(invalid_path)?;
+        for (key, expected) in [("owner", owner), ("repo", repo)] {
+            if args.get(key).is_some_and(|v| v.as_str() != Some(expected)) {
+                return Err(McpError::OperationDenied("repository mismatch".into()));
+            }
+            bound.insert(key.into(), Value::String(expected.into()));
         }
     }
-    let owner = Value::String(owner.into());
-    let repo = Value::String(repo.into());
-    render(&op.path_template, |key| match key {
-        "owner" => Some(&owner),
-        "repo" => Some(&repo),
-        _ => args.get(key),
+
+    for (param, prefix) in &op.param_prefixes {
+        let val = bound
+            .get(param)
+            .or_else(|| args.get(param))
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::OperationDenied("parameter prefix denied".into()))?;
+        if !val.starts_with(prefix.as_str()) {
+            return Err(McpError::OperationDenied("parameter prefix denied".into()));
+        }
+    }
+    Ok(bound)
+}
+
+fn effective_args(args: &Value, bound: &BTreeMap<String, Value>) -> Value {
+    if bound.is_empty() {
+        return args.clone();
+    }
+    let mut map = args.as_object().cloned().unwrap_or_default();
+    for (k, v) in bound {
+        map.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    Value::Object(map)
+}
+
+#[cfg(test)]
+fn operation_path(op: &PackOperation, resource: &str, args: &Value) -> Result<String, McpError> {
+    let bound = enforce_resource_and_prefixes(op, resource, args)?;
+    render(&op.path_template, |key| {
+        bound.get(key).or_else(|| args.get(key))
     })
+}
+
+fn apply_query_params(op: &PackOperation, args: &Value, url: &mut Url) -> Result<(), McpError> {
+    if op.query_params.is_empty() {
+        return Ok(());
+    }
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    for qp in &op.query_params {
+        let Some(val) = args.get(qp) else {
+            continue;
+        };
+        let rendered = match val {
+            Value::String(s) => {
+                if s.len() > 1024 || s.chars().any(char::is_control) {
+                    return Err(invalid_path());
+                }
+                s.clone()
+            }
+            Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return Err(invalid_path()),
+        };
+        pairs.push((qp.as_str(), rendered));
+    }
+    if !pairs.is_empty() {
+        let mut ser = url.query_pairs_mut();
+        for (k, v) in pairs {
+            ser.append_pair(k, &v);
+        }
+    }
+    Ok(())
+}
+
+fn build_param_headers(
+    op: &PackOperation,
+    args: &Value,
+) -> Result<Vec<(HeaderName, HeaderValue)>, McpError> {
+    let mut headers = Vec::new();
+    for (arg_name, header_name) in &op.header_params {
+        let Some(raw) = args.get(arg_name) else {
+            continue;
+        };
+        let s = raw.as_str().ok_or_else(invalid_path)?;
+        if s.is_empty()
+            || s.len() > 256
+            || !s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+            || is_forbidden_param_header(header_name)
+        {
+            return Err(invalid_path());
+        }
+        let hname = HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| invalid_path())?;
+        let hval = HeaderValue::from_str(s).map_err(|_| invalid_path())?;
+        headers.push((hname, hval));
+    }
+    Ok(headers)
+}
+
+const MAX_FORM_DEPTH: usize = 8;
+const MAX_FORM_PAIRS: usize = 512;
+
+fn flatten_form_value(
+    prefix: &str,
+    value: &Value,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), McpError> {
+    if depth > MAX_FORM_DEPTH {
+        return Err(invalid_path());
+    }
+    match value {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Err(invalid_path());
+            }
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                let next_key = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}[{key}]")
+                };
+                flatten_form_value(&next_key, &map[key], depth + 1, out)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            if prefix.is_empty() || items.is_empty() {
+                return Err(invalid_path());
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let next_key = format!("{prefix}[{idx}]");
+                flatten_form_value(&next_key, item, depth + 1, out)?;
+            }
+            Ok(())
+        }
+        Value::String(s) => {
+            if prefix.is_empty() || out.len() >= MAX_FORM_PAIRS {
+                return Err(invalid_path());
+            }
+            out.push((prefix.to_owned(), s.clone()));
+            Ok(())
+        }
+        Value::Number(n) => {
+            if prefix.is_empty() || out.len() >= MAX_FORM_PAIRS {
+                return Err(invalid_path());
+            }
+            out.push((prefix.to_owned(), n.to_string()));
+            Ok(())
+        }
+        Value::Bool(b) => {
+            if prefix.is_empty() || out.len() >= MAX_FORM_PAIRS {
+                return Err(invalid_path());
+            }
+            out.push((prefix.to_owned(), b.to_string()));
+            Ok(())
+        }
+        Value::Null => Err(invalid_path()),
+    }
+}
+
+fn prepare_request_body(
+    op: &PackOperation,
+    args: &Value,
+) -> Result<Option<EncodedBody>, McpError> {
+    let raw_body = args.get("body");
+    let effective_value = if !op.allowed_body_fields.is_empty() || !op.pinned_body.is_empty() {
+        let mut map = match raw_body {
+            Some(Value::Object(m)) => m.clone(),
+            None if !op.pinned_body.is_empty() => Map::new(),
+            _ => return Err(invalid_path()),
+        };
+        if !op.allowed_body_fields.is_empty() {
+            for k in map.keys() {
+                if !op.allowed_body_fields.iter().any(|allowed| allowed == k)
+                    && !op.pinned_body.contains_key(k)
+                {
+                    return Err(McpError::OperationDenied("body field not allowed".into()));
+                }
+            }
+        }
+        for (k, expected) in &op.pinned_body {
+            if map.get(k).is_some_and(|v| v != expected) {
+                return Err(McpError::OperationDenied(
+                    "pinned body field mismatch".into(),
+                ));
+            }
+            map.insert(k.clone(), expected.clone());
+        }
+        Some(Value::Object(map))
+    } else {
+        raw_body.cloned()
+    };
+
+    let Some(val) = effective_value else {
+        return Ok(None);
+    };
+    match op.body_encoding {
+        BodyEncoding::Json => Ok(Some(EncodedBody::Json(val))),
+        BodyEncoding::FormUrlEncoded => {
+            if !val.is_object() {
+                return Err(invalid_path());
+            }
+            let mut pairs = Vec::new();
+            flatten_form_value("", &val, 0, &mut pairs)?;
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .finish();
+            Ok(Some(EncodedBody::FormUrlEncoded(encoded)))
+        }
+        BodyEncoding::RawText => {
+            let s = val.as_str().ok_or_else(invalid_path)?;
+            Ok(Some(EncodedBody::RawText(s.to_owned())))
+        }
+    }
 }
 
 impl PackExecutor for HttpPackExecutor {
     fn execute(&self, op: &PackOperation, resource: &str, args: &Value) -> Result<Value, McpError> {
         let method = Method::from_bytes(op.method.as_bytes())
             .map_err(|_| McpError::InvalidRequest("invalid HTTP method".into()))?;
+        let bound = enforce_resource_and_prefixes(op, resource, args)?;
+        let merged = effective_args(args, &bound);
         let mut url = self.origin()?;
-        url.set_path(&operation_path(op, resource, args)?);
+        url.set_path(&render(&op.path_template, |key| merged.get(key))?);
+        apply_query_params(op, &merged, &mut url)?;
 
         let run = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(self.send(method, url, args))
+                .block_on(self.send(op, method, url, &merged))
         };
         match tokio::runtime::Handle::try_current() {
             Err(_) => run(),
@@ -462,5 +775,224 @@ mod tests {
                 assert!(!result.unwrap_err().to_string().contains("test-error"));
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supports_form_encoding_query_headers_resource_template_and_pinned_body() {
+        use bulkhead_packs::{CapabilityPack, PackRiskClass, PackTrustTier};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let pack = CapabilityPack::from_toml(
+            r#"
+id = "stripe-cf-test"
+version = "1.0.0"
+trust_tier = "LocalCompiled"
+origin = "https://api.example.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "stripe.payment_links.create"
+method = "POST"
+path_template = "/v1/payment_links"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["body", "idempotency_key"]
+response_projection = ["id"]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["line_items", "metadata"]
+
+[[operations]]
+id = "stripe.payment_links.deactivate"
+method = "POST"
+path_template = "/v1/payment_links/{payment_link_id}"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["payment_link_id", "body"]
+response_projection = ["id", "active"]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+allowed_body_fields = ["active"]
+pinned_body = { active = false }
+
+[[operations]]
+id = "stripe.sessions.list"
+method = "GET"
+path_template = "/v1/checkout/sessions"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["limit", "status", "starting_after"]
+query_params = ["limit", "status", "starting_after"]
+response_projection = ["has_more"]
+deny_capability_urls = true
+
+[[operations]]
+id = "cf.kv.write"
+method = "PUT"
+path_template = "/accounts/{account_id}/namespaces/{namespace_id}/values/{key_name}"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "namespace_id", "key_name", "body"]
+response_projection = ["success"]
+deny_capability_urls = true
+resource_template = "cf-kv:{account_id}/{namespace_id}"
+param_prefixes = { key_name = "probe:" }
+"#,
+        )
+        .unwrap();
+        pack.validate("https://api.example.com").unwrap();
+        assert_eq!(pack.trust_tier, PackTrustTier::LocalCompiled);
+
+        // 1. Forbidden body field rejected (`transfer_data` not in allowed_body_fields).
+        let create_op = pack.operation("stripe.payment_links.create").unwrap();
+        assert!(prepare_request_body(
+            create_op,
+            &json!({"body": {"transfer_data": {"destination": "acct_evil"}}})
+        )
+        .is_err());
+
+        // 2. Pinned body rejects override (`active: true`) and fills `active: false` when omitted.
+        let deact_op = pack.operation("stripe.payment_links.deactivate").unwrap();
+        assert!(prepare_request_body(deact_op, &json!({"body": {"active": true}})).is_err());
+        match prepare_request_body(deact_op, &json!({})).unwrap().unwrap() {
+            EncodedBody::FormUrlEncoded(s) => assert_eq!(s, "active=false"),
+            _ => panic!("expected FormUrlEncoded"),
+        }
+
+        // 3. Resource template + param_prefixes block mismatched account/namespace or non-probe key.
+        let kv_op = pack.operation("cf.kv.write").unwrap();
+        assert_eq!(
+            operation_path(
+                kv_op,
+                "cf-kv:acc1/ns2",
+                &json!({"account_id": "acc1", "namespace_id": "ns2", "key_name": "probe:demo:index.html"})
+            )
+            .unwrap(),
+            "/accounts/acc1/namespaces/ns2/values/probe:demo:index.html"
+        );
+        assert!(operation_path(
+            kv_op,
+            "cf-kv:acc1/ns2",
+            &json!({"account_id": "accEVIL", "namespace_id": "ns2", "key_name": "probe:demo:index.html"})
+        )
+        .is_err());
+        assert!(operation_path(
+            kv_op,
+            "cf-kv:acc1/ns2",
+            &json!({"account_id": "acc1", "namespace_id": "ns2", "key_name": "metrics:demo"})
+        )
+        .is_err());
+
+        // 4. Live loopback POST sends FormUrlEncoded + Idempotency-Key.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut exec = executor();
+        exec.loopback_override = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                reader.read_line(&mut req).await.unwrap();
+            }
+            assert!(req.starts_with("POST /v1/payment_links HTTP/1.1\r\n"));
+            let low = req.to_ascii_lowercase();
+            assert!(low.lines().any(|l| l == "idempotency-key: idem-123"));
+            assert!(low.lines().any(|l| l == "content-type: application/x-www-form-urlencoded"));
+            let len: usize = low
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body_bytes = vec![0u8; len];
+            reader.read_exact(&mut body_bytes).await.unwrap();
+            let form = String::from_utf8(body_bytes).unwrap();
+            assert!(form.contains("line_items%5B0%5D%5Bprice%5D=price_1"));
+            assert!(form.contains("metadata%5Bkiln_probe_id%5D=demo"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"plink_1\"}")
+                .await
+                .unwrap();
+        });
+        let out = exec
+            .execute(
+                create_op,
+                "stripe:stage1",
+                &json!({
+                    "idempotency_key": "idem-123",
+                    "body": {
+                        "line_items": [{"price": "price_1", "quantity": 1}],
+                        "metadata": {"kiln_probe_id": "demo"}
+                    }
+                }),
+            )
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(out, json!({"id": "plink_1"}));
+
+        // 5. Live loopback GET encodes query_params cleanly.
+        let list_op = pack.operation("stripe.sessions.list").unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        exec.loopback_override = Some(format!("http://{}", listener2.local_addr().unwrap()));
+        let server2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                reader.read_line(&mut req).await.unwrap();
+            }
+            assert!(
+                req.starts_with("GET /v1/checkout/sessions?limit=50&status=complete&starting_after=cs_1 HTTP/1.1\r\n"),
+                "unexpected request line: {req}"
+            );
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"has_more\":false}")
+                .await
+                .unwrap();
+        });
+        let out2 = exec
+            .execute(
+                list_op,
+                "stripe:stage1",
+                &json!({"limit": 50, "status": "complete", "starting_after": "cs_1"}),
+            )
+            .unwrap();
+        server2.await.unwrap();
+        assert_eq!(out2, json!({"has_more": false}));
+
+        // 6. Pack validation rejects forbidden header_params (`Authorization`).
+        let bad_pack = CapabilityPack::from_toml(
+            r#"
+id = "bad"
+version = "1.0.0"
+trust_tier = "LocalCompiled"
+origin = "https://api.example.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "op.bad"
+method = "GET"
+path_template = "/x"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["auth"]
+header_params = { auth = "Authorization" }
+response_projection = ["id"]
+deny_capability_urls = true
+"#,
+        )
+        .unwrap();
+        assert!(bad_pack.validate("https://api.example.com").is_err());
+        let _ = PackRiskClass::ReadOnly;
     }
 }

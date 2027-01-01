@@ -150,8 +150,13 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
         entry.outcome = "ok".into();
         entry.response_digest = audit::digest(text.as_bytes());
         let receipt = self.journal.append(entry);
-        Ok(json!({"content":[{"type":"text","text":text}],"isError":false,
-            "receipt_id":receipt.receipt_id,"receipt_signature_b64":receipt.signature_b64}))
+        Ok(json!({
+            "content":[{"type":"text","text":text}],
+            "isError":false,
+            "receipt_id":receipt.receipt_id,
+            "receipt_signature_b64":receipt.signature_b64,
+            "receipt":receipt
+        }))
     }
 
     fn execute(&mut self, name: &str, resource: &str, arguments: &Value, now: DateTime<Utc>)
@@ -207,14 +212,7 @@ fn tool_args(op: &PackOperation,resource: &str,arguments: &Value) -> Result<Valu
     if args.keys().any(|k| k=="resource" || !op.allowed_params.contains(k)) {
         return Err(invalid_params());
     }
-    if op.id.starts_with("github.") && (args.contains_key("owner") || args.contains_key("repo")) {
-        let repo = resource.strip_prefix("repo:").unwrap_or(resource);
-        let (owner,repo)=repo.split_once('/').ok_or_else(invalid_params)?;
-        for (key,expected) in [("owner",owner),("repo",repo)] {
-            if args.get(key).is_some_and(|v|v.as_str()!=Some(expected)) {
-                return Err(McpError::OperationDenied("repository mismatch".into()));
-            }
-        }
-    }
-    Ok(Value::Object(args))
+    let obj = Value::Object(args);
+    crate::http_executor::enforce_resource_and_prefixes(op, resource, &obj)?;
+    Ok(obj)
 }

@@ -212,6 +212,40 @@ pub fn lease(cmd: LeaseCmd) -> Result<()> {
     }
 }
 
+struct JournalLockGuard {
+    _file: fs::File,
+}
+
+impl JournalLockGuard {
+    fn acquire(receipts_path: &Path) -> Result<Self> {
+        if let Some(parent) = receipts_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut name = receipts_path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("invalid receipts file path"))?
+            .to_os_string();
+        name.push(".lock");
+        let lock_path = receipts_path.with_file_name(name);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open journal lock {}", lock_path.display()))?;
+        file.try_lock().map_err(|_| {
+            anyhow::anyhow!(
+                "receipts journal is locked by another MCP session ({})",
+                lock_path.display()
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
 pub fn mcp(cmd: McpCmd) -> Result<()> {
     match cmd {
         McpCmd::Serve {
@@ -245,10 +279,34 @@ pub fn mcp(cmd: McpCmd) -> Result<()> {
             );
             executor.loopback_override = loopback_override;
 
+            let _journal_lock = match receipts_file.as_ref() {
+                Some(r_path) => Some(JournalLockGuard::acquire(r_path)?),
+                None => None,
+            };
+
+            let journal = match receipts_file.as_ref() {
+                Some(r_path) => match fs::metadata(r_path) {
+                    Ok(meta) if meta.len() > 0 => {
+                        let existing = PersistentReceiptStore::load_from_file(r_path)?;
+                        ReceiptJournal::resume(daemon_signing_key, existing)?
+                    }
+                    Ok(_) => ReceiptJournal::new(daemon_signing_key),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        ReceiptJournal::new(daemon_signing_key)
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed to inspect receipts file {}", r_path.display())
+                        });
+                    }
+                },
+                None => ReceiptJournal::new(daemon_signing_key),
+            };
+
             let mut server = McpServer {
                 pack: loaded_pack,
                 evaluator: LeaseEvaluator::new(effective),
-                journal: ReceiptJournal::new(daemon_signing_key),
+                journal,
                 executor,
                 approver: FailClosedStepUpApprover,
                 redactor: Some(redactor),
@@ -259,7 +317,7 @@ pub fn mcp(cmd: McpCmd) -> Result<()> {
             server.serve_stdio(stdin.lock(), stdout.lock())?;
 
             if let Some(r_path) = receipts_file {
-                for r in server.journal.receipts() {
+                for r in server.journal.new_receipts() {
                     PersistentReceiptStore::append_to_file(&r_path, r)?;
                 }
             }

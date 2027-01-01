@@ -10,7 +10,8 @@ pub use builtin::{builtin_cloudflare_pack, builtin_github_pack, builtin_private_
 pub use compiler::compile_openapi_json;
 pub use projector::{project_response_json, ProjectedResponse};
 pub use schema::{
-    AuthPlacement, CapabilityPack, PackError, PackOperation, PackRiskClass, PackTrustTier,
+    is_forbidden_param_header, AuthPlacement, BodyEncoding, CapabilityPack, PackError,
+    PackOperation, PackRiskClass, PackTrustTier,
 };
 
 #[cfg(test)]

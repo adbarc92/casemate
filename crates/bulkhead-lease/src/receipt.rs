@@ -82,11 +82,27 @@ pub struct ReceiptJournal {
     key: SigningKey,
     receipts: Vec<ActionReceipt>,
     head_hash: String,
+    initial_len: usize,
 }
 
 impl ReceiptJournal {
     pub fn new(key: SigningKey) -> Self {
-        Self { key, receipts: Vec::new(), head_hash: GENESIS.into() }
+        Self { key, receipts: Vec::new(), head_hash: GENESIS.into(), initial_len: 0 }
+    }
+
+    pub fn resume(key: SigningKey, existing: Vec<ActionReceipt>) -> Result<Self, LeaseError> {
+        verify_receipt_chain(&existing, &key.verifying_key(), None)?;
+        let head_hash = existing
+            .last()
+            .map(ActionReceipt::hash)
+            .unwrap_or_else(|| GENESIS.into());
+        let initial_len = existing.len();
+        Ok(Self {
+            key,
+            receipts: existing,
+            head_hash,
+            initial_len,
+        })
     }
 
     pub fn append(&mut self, entry: ReceiptEntry) -> ActionReceipt {
@@ -126,6 +142,8 @@ impl ReceiptJournal {
     }
 
     pub fn receipts(&self) -> &[ActionReceipt] { &self.receipts }
+
+    pub fn new_receipts(&self) -> &[ActionReceipt] { &self.receipts[self.initial_len..] }
 }
 
 /// A checkpoint authenticates a prefix. Keep the latest checkpoint independently

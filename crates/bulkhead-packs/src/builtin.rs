@@ -32,6 +32,13 @@ fn operation(
         allowed_params: params.iter().map(|s| (*s).into()).collect(),
         response_projection: fields.iter().map(|s| (*s).into()).collect(),
         deny_capability_urls: true,
+        body_encoding: Default::default(),
+        query_params: Vec::new(),
+        header_params: Default::default(),
+        resource_template: None,
+        param_prefixes: Default::default(),
+        allowed_body_fields: Vec::new(),
+        pinned_body: Default::default(),
     }
 }
 

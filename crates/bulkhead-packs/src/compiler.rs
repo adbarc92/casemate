@@ -403,6 +403,13 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
                 allowed_params: params,
                 response_projection,
                 deny_capability_urls: true,
+                body_encoding: Default::default(),
+                query_params: Vec::new(),
+                header_params: Default::default(),
+                resource_template: None,
+                param_prefixes: Default::default(),
+                allowed_body_fields: Vec::new(),
+                pinned_body: Default::default(),
             });
         }
     }
