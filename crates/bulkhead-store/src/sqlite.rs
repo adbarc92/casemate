@@ -466,17 +466,24 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
 
-        let (total_calls_i64, total_spend_i64, max_used_ms): (i64, i64, Option<i64>) = tx
+        let existing_totals: Option<(i64, i64, i64)> = tx
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(spend_cents), 0), MAX(used_at_ms)
-                 FROM lease_usage_events
+                "SELECT total_calls, total_spend_cents, max_used_at_ms
+                 FROM lease_usage_totals
                  WHERE lease_id = ?1 AND operation = ?2",
                 params![claim.lease_id, claim.operation],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
+            .optional()
             .map_err(storage_error)?;
-        let total_calls = u64::try_from(total_calls_i64).map_err(storage_error)?;
-        let total_spend = u64::try_from(total_spend_i64).map_err(storage_error)?;
+        let (total_calls, total_spend, max_used_ms) = match existing_totals {
+            Some((c, s, m)) => (
+                u64::try_from(c).map_err(storage_error)?,
+                u64::try_from(s).map_err(storage_error)?,
+                Some(m),
+            ),
+            None => (0, 0, None),
+        };
         // Monotonic per-(lease_id, operation) millisecond high-water mark so backward wall-clock
         // adjustments can never age recorded claims out of the rolling window prematurely.
         let effective_now_ms = max_used_ms.map_or(now_ms, |m| now_ms.max(m));
@@ -511,6 +518,7 @@ impl SqliteStore {
             None
         };
 
+        let next_calls = total_calls + 1;
         let next_spend = total_spend
             .checked_add(claim.spend_cents)
             .ok_or_else(|| BulkheadError::QuotaExceeded("cumulative spend overflow".into()))?;
@@ -529,6 +537,23 @@ impl SqliteStore {
         }
 
         tx.execute(
+            "INSERT INTO lease_usage_totals (lease_id, operation, total_calls, total_spend_cents, max_used_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(lease_id, operation) DO UPDATE SET
+                total_calls = excluded.total_calls,
+                total_spend_cents = excluded.total_spend_cents,
+                max_used_at_ms = excluded.max_used_at_ms",
+            params![
+                claim.lease_id,
+                claim.operation,
+                next_calls as i64,
+                next_spend as i64,
+                effective_now_ms,
+            ],
+        )
+        .map_err(storage_error)?;
+
+        tx.execute(
             "INSERT INTO lease_usage_events (lease_id, operation, resource, spend_cents, used_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -543,7 +568,7 @@ impl SqliteStore {
         tx.commit().map_err(storage_error)?;
 
         Ok(LeaseQuotaUsage {
-            lifetime_calls: total_calls + 1,
+            lifetime_calls: next_calls,
             window_calls: window_calls_after,
             lifetime_spend_cents: next_spend,
         })

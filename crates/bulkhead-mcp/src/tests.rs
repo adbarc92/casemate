@@ -395,7 +395,7 @@ max = 50000000
         rules: vec![OperationRule {
             operation: "campaign.create".into(),
             resources: vec!["ad-account:1".into()],
-            max_calls: 10,
+            max_calls: 2,
             step_up: false,
             risk_class: RiskClass::ExternalVisible,
             max_calls_per_window: Some(CallWindowQuota {

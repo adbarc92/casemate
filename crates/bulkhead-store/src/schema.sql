@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS killswitch_state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS lease_usage_totals (
+    lease_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    total_calls INTEGER NOT NULL,
+    total_spend_cents INTEGER NOT NULL,
+    max_used_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (lease_id, operation)
+);
+
 CREATE TABLE IF NOT EXISTS lease_usage_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     lease_id TEXT NOT NULL,
