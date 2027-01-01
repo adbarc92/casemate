@@ -489,20 +489,56 @@ fn random_base64() -> SecretString {
     SecretString::new(STANDARD.encode(bytes.expose_bytes()))
 }
 
+fn same_destination(a: &Path, b: &Path) -> Result<bool> {
+    let abs_a = std::path::absolute(a)?;
+    let abs_b = std::path::absolute(b)?;
+    let canon = |p: &Path| -> Result<std::path::PathBuf> {
+        if p.exists() {
+            Ok(fs::canonicalize(p)?)
+        } else if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            let dir = if parent.exists() {
+                fs::canonicalize(parent)?
+            } else {
+                parent.to_path_buf()
+            };
+            Ok(dir.join(name))
+        } else {
+            Ok(p.to_path_buf())
+        }
+    };
+    let pa = canon(&abs_a)?;
+    let pb = canon(&abs_b)?;
+    #[cfg(windows)]
+    {
+        Ok(pa
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pb.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(pa == pb)
+    }
+}
+
 pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     if let Some(pub_path) = pub_out {
+        if let Some(parent) = pub_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        ensure!(
+            !same_destination(out, pub_path)?,
+            "refusing to write private and public key to the same path: {}",
+            out.display()
+        );
         if let Ok(meta) = fs::symlink_metadata(pub_path) {
             ensure!(
                 force && meta.is_file(),
                 "refusing to overwrite {}",
                 pub_path.display()
             );
-        }
-        if let Some(parent) = pub_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
         }
     }
     let key = SigningKey::generate(&mut OsRng);

@@ -20,17 +20,20 @@ function syncWorkspace(dest) {
   }
 }
 
-function runGateExpectFail(gateId, targetRelPath, mutate) {
+function runGateExpectFail(gateId, pkgName, targetRelPath, mutate) {
   const gate = GATES.find((g) => g.id === gateId);
   assert.ok(gate, `gate ${gateId} must exist in docs/atlas/gates.json`);
   const env = { ...process.env, CARGO_TARGET_DIR: TARGET_DIR };
   const targetFile = path.join(WORK_DIR, targetRelPath);
   const original = fs.readFileSync(targetFile, 'utf8');
   try {
+    // 0. Clear only this crate's cached artifacts so repeated runs never reuse a sabotaged binary.
+    execSync(`cargo clean -p ${pkgName}`, { cwd: WORK_DIR, env, stdio: 'pipe', timeout: 120_000 });
     // 1. Verify pristine gate compiles and passes before mutation.
     execSync(gate.check, { cwd: WORK_DIR, env, stdio: 'pipe', timeout: 600_000 });
     // 2. Apply deliberate invariant violation and prove it still compiles and fails an invariant test.
     mutate(WORK_DIR);
+    execSync(`cargo clean -p ${pkgName}`, { cwd: WORK_DIR, env, stdio: 'pipe', timeout: 120_000 });
     let failed = false;
     try {
       execSync(gate.check, { cwd: WORK_DIR, env, stdio: 'pipe', timeout: 600_000 });
@@ -61,7 +64,7 @@ try {
   syncWorkspace(WORK_DIR);
 
   // 1. lease.G1: sabotage receipt chain verification to always return Ok(())
-  runGateExpectFail('lease.G1', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
+  runGateExpectFail('lease.G1', 'bulkhead-lease', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
     const f = path.join(tmp, 'crates/bulkhead-lease/src/receipt.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
@@ -73,7 +76,7 @@ try {
   });
 
   // 2. packs.G1: sabotage capability-URL detector is_sensitive() to return false
-  runGateExpectFail('packs.G1', 'crates/bulkhead-packs/src/projector.rs', (tmp) => {
+  runGateExpectFail('packs.G1', 'bulkhead-packs', 'crates/bulkhead-packs/src/projector.rs', (tmp) => {
     const f = path.join(tmp, 'crates/bulkhead-packs/src/projector.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
@@ -85,7 +88,7 @@ try {
   });
 
   // 3. guard.G1: sabotage SSRF IP blocker is_ip_blocked() to return false (while still compiling cleanly)
-  runGateExpectFail('guard.G1', 'crates/bulkhead-guard/src/egress.rs', (tmp) => {
+  runGateExpectFail('guard.G1', 'bulkhead-guard', 'crates/bulkhead-guard/src/egress.rs', (tmp) => {
     const f = path.join(tmp, 'crates/bulkhead-guard/src/egress.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
@@ -97,7 +100,7 @@ try {
   });
 
   // 4. mcp.G1: sabotage McpServer kill-switch enforcement so check_operation is skipped
-  runGateExpectFail('mcp.G1', 'crates/bulkhead-mcp/src/server.rs', (tmp) => {
+  runGateExpectFail('mcp.G1', 'bulkhead-mcp', 'crates/bulkhead-mcp/src/server.rs', (tmp) => {
     const f = path.join(tmp, 'crates/bulkhead-mcp/src/server.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(

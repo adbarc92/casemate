@@ -156,10 +156,60 @@ fn stripe_webhooks_pack_strips_signing_secret_and_projects_events_array() {
 }
 
 #[test]
-fn cloudflare_deploy_pack_pins_secret_text_and_denies_destructive_ops() {
+fn cloudflare_deploy_pack_pins_secret_text_projects_json_settings_and_denies_destructive_ops() {
     let raw = fs::read_to_string(packs_root().join("cloudflare-deploy.pack.toml")).unwrap();
     let pack = CapabilityPack::from_toml(&raw).unwrap();
     pack.validate("https://api.cloudflare.com").unwrap();
+
+    let settings_op = pack.operation("cloudflare.workers.script.settings").unwrap();
+    assert_eq!(
+        settings_op.path_template,
+        "/client/v4/accounts/{account_id}/workers/scripts/{script_name}/settings"
+    );
+    let settings_resp = json!({
+        "success": true,
+        "result": {
+            "compatibility_date": "2026-12-01",
+            "logpush": false,
+            "usage_model": "standard",
+            "bindings": [{ "name": "SECRET_KEY", "type": "secret_text" }]
+        }
+    });
+    let proj_settings = project_response_json(
+        &settings_resp,
+        &settings_op.response_projection,
+        settings_op.deny_capability_urls,
+        None,
+    )
+    .unwrap();
+    assert_eq!(proj_settings.value["success"], true);
+    assert_eq!(proj_settings.value["result"]["compatibility_date"], "2026-12-01");
+    assert_eq!(proj_settings.value["result"]["usage_model"], "standard");
+    assert!(!proj_settings.value.to_string().contains("SECRET_KEY"));
+
+    let deployments_op = pack.operation("cloudflare.workers.deployments.list").unwrap();
+    let deployments_resp = json!({
+        "success": true,
+        "result": {
+            "deployments": [
+                {
+                    "id": "dep_01",
+                    "source": "api",
+                    "created_on": "2027-01-01T00:00:00Z",
+                    "author_email": "private@example.com"
+                }
+            ]
+        }
+    });
+    let proj_dep = project_response_json(
+        &deployments_resp,
+        &deployments_op.response_projection,
+        deployments_op.deny_capability_urls,
+        None,
+    )
+    .unwrap();
+    assert_eq!(proj_dep.value["result"]["deployments"][0]["id"], "dep_01");
+    assert!(!proj_dep.value.to_string().contains("private@example.com"));
 
     let put_secret = pack.operation("cloudflare.workers.secrets.put").unwrap();
     assert!(put_secret.step_up);

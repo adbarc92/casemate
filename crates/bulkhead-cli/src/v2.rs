@@ -9,7 +9,8 @@ use bulkhead_core::{
     StoredSecretRecord,
 };
 use bulkhead_crypto::{
-    check_action_allowed, destination_pin_hash, KillSwitchVerifier, SecretOwner,
+    check_action_allowed, destination_pin_hash, KillSwitchVerifier, SecretOwner, TokenPepperRing,
+    VaultKeyring,
 };
 use bulkhead_guard::Redactor;
 use bulkhead_lease::{
@@ -559,40 +560,90 @@ pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
         }));
     };
 
-    // 1. Private key files & public keys in --keys-dir
-    for fname in [
-        "master.key",
-        "token_pepper.key",
-        "approver.ed25519",
-        "killswitch.ed25519",
-    ] {
-        let p = opts.keys_dir.join(fname);
-        match keys::verify_private_acl(&p) {
-            Ok(()) => record(
-                &format!("key_acl:{fname}"),
+    // 1. Private key files (ACL + cryptographic validity) & public keys in --keys-dir
+    {
+        let master_path = opts.keys_dir.join("master.key");
+        let res = keys::read_private_key(&master_path)
+            .and_then(|s| Ok(VaultKeyring::from_base64(s.expose().trim(), None)?));
+        match res {
+            Ok(ring) => record(
+                "key:master.key",
                 true,
-                json!({ "path": p.display().to_string(), "acl": "owner_only" }),
+                json!({
+                    "path": master_path.display().to_string(),
+                    "acl": "owner_only",
+                    "key_id": ring.primary_key_id(),
+                }),
             ),
             Err(err) => record(
-                &format!("key_acl:{fname}"),
+                "key:master.key",
                 false,
-                json!({ "path": p.display().to_string(), "error": err.to_string() }),
+                json!({ "path": master_path.display().to_string(), "error": err.to_string() }),
             ),
         }
     }
-    for fname in ["approver.pub", "killswitch.pub"] {
-        let p = opts.keys_dir.join(fname);
-        let res = keys::read_public_key(&p).and_then(|s| parse_verifying_key(s.expose()));
+    {
+        let pepper_path = opts.keys_dir.join("token_pepper.key");
+        let res = keys::read_private_key(&pepper_path)
+            .and_then(|s| Ok(TokenPepperRing::from_base64(s.expose().trim(), None)?));
         match res {
             Ok(_) => record(
-                &format!("pubkey:{fname}"),
+                "key:token_pepper.key",
                 true,
-                json!({ "path": p.display().to_string() }),
+                json!({ "path": pepper_path.display().to_string(), "acl": "owner_only" }),
             ),
             Err(err) => record(
-                &format!("pubkey:{fname}"),
+                "key:token_pepper.key",
                 false,
-                json!({ "path": p.display().to_string(), "error": err.to_string() }),
+                json!({ "path": pepper_path.display().to_string(), "error": err.to_string() }),
+            ),
+        }
+    }
+    for (priv_name, pub_name) in [
+        ("approver.ed25519", "approver.pub"),
+        ("killswitch.ed25519", "killswitch.pub"),
+    ] {
+        let priv_path = opts.keys_dir.join(priv_name);
+        let pub_path = opts.keys_dir.join(pub_name);
+        let priv_res = keys::signing_key(&priv_path);
+        match &priv_res {
+            Ok(_) => record(
+                &format!("key:{priv_name}"),
+                true,
+                json!({ "path": priv_path.display().to_string(), "acl": "owner_only" }),
+            ),
+            Err(err) => record(
+                &format!("key:{priv_name}"),
+                false,
+                json!({ "path": priv_path.display().to_string(), "error": err.to_string() }),
+            ),
+        }
+        let pub_res = keys::read_public_key(&pub_path).and_then(|s| parse_verifying_key(s.expose()));
+        match (&priv_res, pub_res) {
+            (Ok(sk), Ok(vk)) => {
+                let matches = sk.verifying_key() == vk;
+                record(
+                    &format!("pubkey:{pub_name}"),
+                    matches,
+                    if matches {
+                        json!({ "path": pub_path.display().to_string(), "matches_private": true })
+                    } else {
+                        json!({
+                            "path": pub_path.display().to_string(),
+                            "error": format!("{pub_name} does not match {priv_name}")
+                        })
+                    },
+                );
+            }
+            (Err(_), Ok(_)) => record(
+                &format!("pubkey:{pub_name}"),
+                true,
+                json!({ "path": pub_path.display().to_string() }),
+            ),
+            (_, Err(err)) => record(
+                &format!("pubkey:{pub_name}"),
+                false,
+                json!({ "path": pub_path.display().to_string(), "error": err.to_string() }),
             ),
         }
     }

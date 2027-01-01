@@ -2,7 +2,7 @@
 form: bulkhead-packs
 owner: alex
 status: active
-globs: ["crates/bulkhead-packs/**"]
+globs: ["crates/bulkhead-packs/**", "packs/**"]
 level: E2
 last-drill: 2027-01-01
 ---

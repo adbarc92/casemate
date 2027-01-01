@@ -608,4 +608,36 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
         !bad_mcp.status.success(),
         "mcp serve MUST reject permissive daemon keyfile ACL"
     );
+
+    // 11. `key generate` MUST refuse identical --out and --pub-out paths (even with --force).
+    let collide = root.join("keys/collide.ed25519");
+    let bad_gen = bin_clean(root)
+        .args([
+            "key",
+            "generate",
+            "--out",
+            collide.to_str().unwrap(),
+            "--pub-out",
+            collide.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_gen.status.success(),
+        "key generate MUST reject identical --out and --pub-out"
+    );
+    assert!(!collide.exists(), "colliding key generate must not create output");
+
+    // 12. `doctor` MUST fail when master.key has valid private ACL but malformed/empty content.
+    let master_path = root.join("keys/master.key");
+    fs::write(&master_path, b"not-valid-base64!!!").unwrap();
+    // Preserve strict owner-only ACL by overwriting in place above; doctor must still reject malformed key material.
+    let bad_doctor = bin_clean(root).args(["doctor"]).output().unwrap();
+    assert!(
+        !bad_doctor.status.success(),
+        "doctor MUST fail on malformed master.key content even when ACL is private"
+    );
+    let doc_json: Value = serde_json::from_slice(&bad_doctor.stdout).unwrap();
+    assert_eq!(doc_json["ok"], false);
 }

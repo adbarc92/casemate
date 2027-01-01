@@ -27,18 +27,35 @@ deny_capability_urls = true
 resource_template = "cf-account:{account_id}"
 
 [[operations]]
-id = "cloudflare.workers.script.metadata"
+id = "cloudflare.workers.script.settings"
 method = "GET"
-path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}/settings"
 risk_class = "ReadOnly"
 step_up = false
 denied_by_default = false
 allowed_params = ["account_id", "script_name"]
 response_projection = [
   "success",
-  "result.id",
-  "result.etag",
-  "result.modified_on",
+  "result.compatibility_date",
+  "result.logpush",
+  "result.usage_model",
+]
+deny_capability_urls = true
+resource_template = "cf-worker:{account_id}/{script_name}"
+
+[[operations]]
+id = "cloudflare.workers.deployments.list"
+method = "GET"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}/deployments"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "script_name"]
+response_projection = [
+  "success",
+  "result.deployments[].id",
+  "result.deployments[].source",
+  "result.deployments[].created_on",
 ]
 deny_capability_urls = true
 resource_template = "cf-worker:{account_id}/{script_name}"
