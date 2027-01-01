@@ -45,6 +45,28 @@ fn env_secret(name: &str) -> Result<Option<SecretString>> {
     }
 }
 
+pub fn vault_keyring(opts: &Options) -> Result<VaultKeyring> {
+    let master = match env_secret("BULKHEAD_MASTER_KEY_B64")? {
+        Some(v) => v,
+        None => read_private_key(&opts.keys_dir.join("master.key"))?,
+    };
+    let old_master = env_secret("BULKHEAD_MASTER_KEY_OLD_B64")?;
+    Ok(VaultKeyring::from_base64(
+        master.expose().trim(),
+        old_master.as_ref().map(SecretString::expose),
+    )?)
+}
+
+pub fn killswitch_verifier(opts: &Options) -> Result<KillSwitchVerifier> {
+    let switch = match &opts.killswitch_pubkey_b64 {
+        Some(v) => SecretString::new(v.clone()),
+        None => read_public_key(&opts.keys_dir.join("killswitch.pub"))?,
+    };
+    Ok(KillSwitchVerifier::new(
+        ApproverVerifyingRing::from_base64_csv(switch.expose())?,
+    ))
+}
+
 pub fn config(opts: &mut Options) -> Result<BrokerConfig> {
     let private = |name: &str, file: &str| match env_secret(name)? {
         Some(v) => Ok(v),
@@ -317,7 +339,7 @@ mod sddl {
     ];
 
     fn chunks_in(s: &str, allowed: &[&str]) -> bool {
-        s.len() % 2 == 0
+        s.len().is_multiple_of(2)
             && s
                 .as_bytes()
                 .chunks(2)
@@ -382,7 +404,7 @@ mod sddl {
     /// Decode an `icacls /save` file: UTF-16LE with or without BOM, or UTF-8.
     pub fn decode_save_file(raw: &[u8]) -> Result<String> {
         fn utf16(bytes: &[u8]) -> Result<String> {
-            ensure!(bytes.len() % 2 == 0, "saved ACL has odd UTF-16 length");
+            ensure!(bytes.len().is_multiple_of(2), "saved ACL has odd UTF-16 length");
             let units: Vec<u16> = bytes
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -465,6 +487,63 @@ fn random_base64() -> SecretString {
     OsRng.fill_bytes(&mut bytes);
     let bytes = SecretBytes::new(bytes);
     SecretString::new(STANDARD.encode(bytes.expose_bytes()))
+}
+
+pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> Result<()> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(pub_path) = pub_out {
+        if let Ok(meta) = fs::symlink_metadata(pub_path) {
+            ensure!(
+                force && meta.is_file(),
+                "refusing to overwrite {}",
+                pub_path.display()
+            );
+        }
+        if let Some(parent) = pub_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let key = SigningKey::generate(&mut OsRng);
+    let secret_b64 = SecretString::new(STANDARD.encode(key.as_bytes()));
+    let pubkey_b64 = STANDARD.encode(key.verifying_key().as_bytes());
+    let key_id = key_id_for_verifying_key(&key.verifying_key());
+
+    let staged = stage(out, force)?;
+    publish(staged, out, secret_b64.as_bytes(), force)?;
+
+    if let Some(pub_path) = pub_out {
+        if force {
+            fs::write(pub_path, pubkey_b64.as_bytes())
+                .with_context(|| format!("cannot write {}", pub_path.display()))?;
+        } else {
+            let mut file = fs::File::create_new(pub_path)
+                .with_context(|| format!("cannot create {}", pub_path.display()))?;
+            file.write_all(pubkey_b64.as_bytes())?;
+            file.sync_all()?;
+        }
+    }
+
+    let mut payload = json!({
+        "generated": true,
+        "key_id": key_id,
+        "pubkey_b64": pubkey_b64,
+        "key_path": out.display().to_string(),
+    });
+    if let Some(pub_path) = pub_out {
+        payload["pubkey_path"] = json!(pub_path.display().to_string());
+    }
+    print_json(&payload)
+}
+
+pub fn print_pubkey(key_path: &Path) -> Result<()> {
+    let key = signing_key(key_path)?;
+    let vk = key.verifying_key();
+    print_json(&json!({
+        "key_id": key_id_for_verifying_key(&vk),
+        "pubkey_b64": STANDARD.encode(vk.as_bytes()),
+    }))
 }
 
 pub fn init(dir: &Path, force: bool) -> Result<()> {

@@ -7,7 +7,7 @@
       "guards": ["I1", "I2", "I3"],
       "check": "cargo test -p bulkhead-lease --quiet",
       "where": ["commit", "ci", "session-stop"],
-      "mode": "shadow",
+      "mode": "block",
       "fixHint": "Preserve monotonic lease attenuation, anti-splice block digests, atomic call budgets, and receipt chain verification in crates/bulkhead-lease.",
       "timeoutMs": 120000,
       "requires": ["Cargo.toml"],
@@ -17,10 +17,10 @@
       "id": "packs.G1",
       "form": "bulkhead-packs",
       "guards": ["I1", "I2"],
-      "check": "cargo test -p bulkhead-packs --lib --quiet",
+      "check": "cargo test -p bulkhead-packs --quiet",
       "where": ["commit", "ci", "session-stop"],
-      "mode": "shadow",
-      "fixHint": "Preserve fail-closed OpenAPI compilation, positive scalar JSON projection, and capability-URL rejection in crates/bulkhead-packs.",
+      "mode": "block",
+      "fixHint": "Preserve fail-closed OpenAPI compilation, positive scalar JSON projection, capability-URL rejection, and audited packs/ registry invariants in crates/bulkhead-packs.",
       "timeoutMs": 120000,
       "requires": ["Cargo.toml"],
       "since": "2026-12-24"
@@ -31,11 +31,23 @@
       "guards": ["I1", "I2"],
       "check": "cargo test -p bulkhead-guard --quiet",
       "where": ["commit", "ci", "session-stop"],
-      "mode": "shadow",
+      "mode": "block",
       "fixHint": "Preserve multi-encoding streaming redaction (including generic token prefixes) and DNS-pinned SSRF IP blocking in crates/bulkhead-guard.",
       "timeoutMs": 120000,
       "requires": ["Cargo.toml"],
       "since": "2026-12-24"
+    },
+    {
+      "id": "mcp.G1",
+      "form": "bulkhead-mcp",
+      "guards": ["I1", "I2", "I3"],
+      "check": "cargo test -p bulkhead-mcp --quiet",
+      "where": ["commit", "ci", "session-stop"],
+      "mode": "block",
+      "fixHint": "Preserve McpServer kill-switch enforcement, HttpPackExecutor path/header/body wire validation, and PersistentReceiptStore integrity in crates/bulkhead-mcp.",
+      "timeoutMs": 120000,
+      "requires": ["Cargo.toml"],
+      "since": "2027-01-01"
     }
   ]
 }

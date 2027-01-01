@@ -3,8 +3,8 @@ form: bulkhead-packs
 owner: alex
 status: active
 globs: ["crates/bulkhead-packs/**"]
-level: E1
-last-drill: never
+level: E2
+last-drill: 2027-01-01
 ---
 
 ## Purpose
@@ -28,7 +28,7 @@ I2: `project_response_json()` returns only explicitly allowlisted scalar leaves 
 ## Gates
 | ID | Guards | Mode |
 |----|--------|------|
-| packs.G1 | I1, I2 | shadow |
+| packs.G1 | I1, I2 | block |
 
 ## Unenforced
 None.

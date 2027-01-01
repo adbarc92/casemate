@@ -9,11 +9,13 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const GATES = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/atlas/gates.json'), 'utf8')).gates;
-const TARGET_DIR = path.join(ROOT, 'target', 'atlas-sabotage');
+const TARGET_DIR = process.env.CARGO_TARGET_DIR
+  ? path.join(process.env.CARGO_TARGET_DIR, 'atlas-sabotage')
+  : path.join(ROOT, 'target', 'atlas-sabotage');
 const WORK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bulkhead-atlas-sabotage-'));
 
 function syncWorkspace(dest) {
-  for (const name of ['Cargo.toml', 'Cargo.lock', 'crates']) {
+  for (const name of ['Cargo.toml', 'Cargo.lock', 'crates', 'packs']) {
     fs.cpSync(path.join(ROOT, name), path.join(dest, name), { recursive: true, force: true });
   }
 }
@@ -93,10 +95,22 @@ try {
     assert.notEqual(next, src, 'expected is_ip_blocked pattern in egress.rs');
     fs.writeFileSync(f, next, 'utf8');
   });
+
+  // 4. mcp.G1: sabotage McpServer kill-switch enforcement so check_operation is skipped
+  runGateExpectFail('mcp.G1', 'crates/bulkhead-mcp/src/server.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/bulkhead-mcp/src/server.rs');
+    const src = fs.readFileSync(f, 'utf8');
+    const next = src.replace(
+      'gate.check_operation(op, now)?;',
+      'let _ = (gate, op, now);',
+    );
+    assert.notEqual(next, src, 'expected kill-switch gate call in server.rs');
+    fs.writeFileSync(f, next, 'utf8');
+  });
 } finally {
   try {
     fs.rmSync(WORK_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
   } catch { /* best-effort cleanup on Windows transient handles */ }
 }
 
-console.log('ALL bulkhead Atlas v2 sabotage fixtures passed (3/3 gates caught violations).');
+console.log('ALL bulkhead Atlas v2 sabotage fixtures passed (4/4 gates caught violations).');

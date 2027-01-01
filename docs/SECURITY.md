@@ -31,6 +31,7 @@ Owner: Alex · Updated: 2026-12-24
 - **Offline `LocalCompiled` packs:** OpenAPI-compiled packs default to fail-closed projections/step-up, but human review is required before promoting to `AuditedRegistry` (Owner: Alex).
 
 ## Security seams & Atlas Forms
-- `docs/atlas/forms/bulkhead-lease.md` — Ed25519 monotonic attenuation, anti-splice digests, race-free call budgets, receipt chain.
-- `docs/atlas/forms/bulkhead-packs.md` — Fail-closed OpenAPI compilation, positive scalar JSON projection, capability-URL blocking.
-- `docs/atlas/forms/bulkhead-guard.md` — Multi-encoding streaming redaction & DNS-pinned SSRF egress guard.
+- `docs/atlas/forms/bulkhead-lease.md` — Ed25519 monotonic attenuation, anti-splice digests, race-free call budgets, receipt chain (`block`).
+- `docs/atlas/forms/bulkhead-packs.md` — Fail-closed OpenAPI compilation, positive scalar JSON projection, capability-URL blocking, audited `packs/` registry (`block`).
+- `docs/atlas/forms/bulkhead-guard.md` — Multi-encoding streaming redaction & DNS-pinned SSRF egress guard (`block`).
+- `docs/atlas/forms/bulkhead-mcp.md` — MCP JSON-RPC stdio server, per-call `KillSwitchGate`, owner-pinned `HttpPackExecutor`, and `PersistentReceiptStore` integrity (`block`).

@@ -1,30 +1,42 @@
 use crate::{
-    cli::{LeaseCmd, McpCmd, PackCmd, ReceiptCmd, ServiceCmd},
-    print_json,
+    cli::{KeyCmd, LeaseCmd, McpCmd, Options, PackCmd, ReceiptCmd, ServiceCmd},
+    keys, print_json,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bulkhead_core::SecretString;
+use bulkhead_core::{
+    validate_slug, Action, CanonicalHost, NewAuditEvent, SecretName, SecretString,
+    StoredSecretRecord,
+};
+use bulkhead_crypto::{
+    check_action_allowed, destination_pin_hash, KillSwitchVerifier, SecretOwner,
+};
 use bulkhead_guard::Redactor;
 use bulkhead_lease::{
     render_approval_digest, verify_receipt_chain, ActionReceipt, ApprovalDigest, ApprovalVerifier,
-    AttenuationParams, CustodyBackend, LeaseError, LeaseEvaluator, LeaseSpec,
-    ReceiptJournal, SameUidCustody, SignedLease, WindowsServiceDescriptor,
+    AttenuationParams, CustodyBackend, LeaseError, LeaseEvaluator, LeaseSpec, ReceiptJournal,
+    SameUidCustody, SignedLease, WindowsServiceDescriptor,
 };
 use bulkhead_mcp::{
     apply_workspace_migration, run_pinned_redacted, scan_workspace_for_secrets, HttpPackExecutor,
-    McpServer, PersistentReceiptStore, PinnedCommandSpec,
+    KillSwitchGate, McpError, McpServer, PersistentReceiptStore, PinnedCommandSpec,
 };
 use bulkhead_packs::{
     builtin_cloudflare_pack, builtin_github_pack, builtin_private_saas_sample_pack,
-    compile_openapi_json, CapabilityPack,
+    compile_openapi_json, CapabilityPack, PackOperation, PackRiskClass,
 };
-use chrono::{Duration, Utc};
+use bulkhead_store::SqliteStore;
+use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use url::Url;
 
 fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
     let bytes = STANDARD
@@ -34,16 +46,114 @@ fn parse_verifying_key(b64: &str) -> Result<VerifyingKey> {
     Ok(key)
 }
 
+fn resolve_owner_verifying_key(
+    b64: Option<&str>,
+    file: Option<&Path>,
+) -> Result<VerifyingKey> {
+    match (b64, file) {
+        (Some(raw), None) => parse_verifying_key(raw),
+        (None, Some(path)) => {
+            let content = keys::read_public_key(path)?;
+            parse_verifying_key(content.expose())
+        }
+        _ => bail!("provide either --owner-pubkey-b64 or --owner-pubkey-file"),
+    }
+}
+
 fn load_signing_key(path: &Path) -> Result<SigningKey> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read signing key {}", path.display()))?;
-    let bytes = STANDARD
-        .decode(raw.trim())
-        .context("invalid base64 signing key")?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Ed25519 signing key must be 32 bytes"))?;
-    Ok(SigningKey::from_bytes(&arr))
+    keys::signing_key(path)
+}
+
+/// Enforce owner-bound destination pinning between a vault secret record and a CapabilityPack origin.
+/// Verifies both the stored `destination_pin_hash` integrity and an exact `http:<canonical-host>`
+/// match with default HTTPS port (443) only.
+fn verify_secret_origin_binding(
+    rec: &StoredSecretRecord,
+    pack: &CapabilityPack,
+) -> Result<String> {
+    let computed_pin = destination_pin_hash(&rec.meta.allowed_targets);
+    ensure!(
+        computed_pin == rec.destination_pin_hash,
+        "vault secret '{}' destination_pin_hash mismatch (refusing tampered metadata)",
+        rec.meta.name
+    );
+    let url = Url::parse(&pack.origin).context("invalid pack origin URL")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(url.path(), "" | "/"),
+        "pack origin must be a bare https:// origin"
+    );
+    if let Some(port) = url.port() {
+        ensure!(
+            port == 443,
+            "vault origin binding does not permit non-default HTTPS port {port}"
+        );
+    }
+    let host_raw = url.host_str().context("pack origin missing host")?;
+    let host = CanonicalHost::parse(host_raw)?;
+    let expected_target = format!("http:{}", host.as_str());
+    ensure!(
+        rec.meta.allowed_targets.iter().any(|t| t == &expected_target),
+        "vault secret '{}' is not pinned to pack origin target '{}' (allowed_targets: {:?})",
+        rec.meta.name,
+        expected_target,
+        rec.meta.allowed_targets
+    );
+    let canonical_origin = format!("https://{}", host.as_str());
+    pack.validate(&canonical_origin)?;
+    Ok(expected_target)
+}
+
+struct StoreKillSwitchGate {
+    store: Arc<SqliteStore>,
+    verifier: KillSwitchVerifier,
+    min_seq: AtomicU64,
+}
+
+impl StoreKillSwitchGate {
+    fn open(
+        store: Arc<SqliteStore>,
+        verifier: KillSwitchVerifier,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        let initial = store
+            .get_killswitch()?
+            .context("signed kill-switch state is missing from vault (fail closed)")?;
+        let _effective_level = verifier
+            .verify(&initial, initial.payload.seq, now)
+            .context("stored kill-switch failed signature verification (fail closed)")?;
+        Ok(Self {
+            store,
+            verifier,
+            min_seq: AtomicU64::new(initial.payload.seq),
+        })
+    }
+}
+
+impl KillSwitchGate for StoreKillSwitchGate {
+    fn check_operation(&self, op: &PackOperation, now: DateTime<Utc>) -> Result<(), McpError> {
+        let Ok(Some(signed)) = self.store.get_killswitch() else {
+            return Err(McpError::KillSwitchActive);
+        };
+        let min_seq = self.min_seq.load(Ordering::Acquire);
+        let effective_level = self
+            .verifier
+            .verify(&signed, min_seq, now)
+            .map_err(|_| McpError::KillSwitchActive)?;
+        self.min_seq.fetch_max(signed.payload.seq, Ordering::AcqRel);
+        let action = if op.risk_class == PackRiskClass::ReadOnly
+            && matches!(op.method.as_str(), "GET" | "HEAD")
+        {
+            Action::CapabilityCallRead
+        } else {
+            Action::CapabilityCallWrite
+        };
+        check_action_allowed(effective_level, action).map_err(|_| McpError::KillSwitchActive)
+    }
 }
 
 fn load_pack(pack_arg: &str) -> Result<CapabilityPack> {
@@ -246,30 +356,108 @@ impl JournalLockGuard {
     }
 }
 
-pub fn mcp(cmd: McpCmd) -> Result<()> {
+pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
     match cmd {
         McpCmd::Serve {
             pack,
             lease,
             owner_pubkey_b64,
+            owner_pubkey_file,
             daemon_key,
+            secret,
+            tenant,
+            vault,
             secret_env,
+            enforce_killswitch,
             receipts_file,
             checkpoint_file,
             loopback_override,
         } => {
+            let now = Utc::now();
             let loaded_pack = load_pack(&pack)?;
             loaded_pack.validate(&loaded_pack.origin)?;
             let lease_raw = fs::read_to_string(&lease)
                 .with_context(|| format!("failed to read {}", lease.display()))?;
             let signed_lease: SignedLease =
                 serde_json::from_str(&lease_raw).context("invalid SignedLease JSON")?;
-            let owner_key = parse_verifying_key(&owner_pubkey_b64)?;
-            let effective = signed_lease.verify(&owner_key, Utc::now())?;
+            let owner_key = resolve_owner_verifying_key(
+                owner_pubkey_b64.as_deref(),
+                owner_pubkey_file.as_deref(),
+            )?;
+            let effective = signed_lease.verify(&owner_key, now)?;
             let daemon_signing_key = load_signing_key(&daemon_key)?;
-            let raw_secret = std::env::var(&secret_env)
-                .with_context(|| format!("environment variable {secret_env} is not set"))?;
-            let credential = SecretString::new(raw_secret);
+
+            let (credential, kill_switch): (SecretString, Option<Box<dyn KillSwitchGate>>) =
+                if let Some(secret_name_raw) = secret {
+                    let tenant = validate_slug(&tenant, "tenant")?;
+                    let vault = validate_slug(&vault, "vault")?;
+                    let secret_name = SecretName::parse(&secret_name_raw)?;
+                    ensure!(
+                        fs::symlink_metadata(&opts.db).is_ok_and(|m| m.is_file()),
+                        "vault database {} does not exist or is not a regular file",
+                        opts.db.display()
+                    );
+                    let keyring = keys::vault_keyring(opts)?;
+                    let ks_verifier = keys::killswitch_verifier(opts)?;
+                    let store = Arc::new(SqliteStore::open(&opts.db)?);
+                    store.assert_audit_chain_valid()?;
+                    let gate = StoreKillSwitchGate::open(store.clone(), ks_verifier, now)?;
+
+                    let rec = store.get_secret_record(&tenant, &vault, secret_name.as_str())?;
+                    let bound_target = verify_secret_origin_binding(&rec, &loaded_pack)?;
+
+                    let owner = SecretOwner {
+                        tenant: &rec.meta.tenant,
+                        vault: &rec.meta.vault,
+                        name: &rec.meta.name,
+                        version: rec.meta.version,
+                    };
+                    let decrypted_bytes = keyring.decrypt(&owner, &rec.ciphertext)?;
+                    let text = std::str::from_utf8(decrypted_bytes.expose_bytes())
+                        .map_err(|_| anyhow::anyhow!("vault secret is not valid UTF-8"))?;
+                    let cred = SecretString::new(text.to_owned());
+                    drop(decrypted_bytes);
+
+                    store.append_audit(
+                        &NewAuditEvent {
+                            actor_id: format!("mcp:{}", effective.spec().principal),
+                            tenant: rec.meta.tenant.clone(),
+                            action: "mcp_session_open".into(),
+                            target: bound_target,
+                            secret_names: vec![rec.meta.name.clone()],
+                            secret_fingerprints: vec![rec.meta.fingerprint.clone()],
+                            jti: None,
+                            outcome: "ok".into(),
+                            detail: format!(
+                                "pack={} lease_id={} vault={}",
+                                loaded_pack.id, effective.spec().lease_id, rec.meta.vault
+                            ),
+                        },
+                        now,
+                    )?;
+                    (cred, Some(Box::new(gate) as Box<dyn KillSwitchGate>))
+                } else if let Some(env_name) = secret_env {
+                    let raw_secret = std::env::var(&env_name)
+                        .with_context(|| format!("environment variable {env_name} is not set"))?;
+                    let gate = if enforce_killswitch {
+                        ensure!(
+                            fs::symlink_metadata(&opts.db).is_ok_and(|m| m.is_file()),
+                            "vault database {} does not exist or is not a regular file",
+                            opts.db.display()
+                        );
+                        let ks_verifier = keys::killswitch_verifier(opts)?;
+                        let store = Arc::new(SqliteStore::open(&opts.db)?);
+                        store.assert_audit_chain_valid()?;
+                        Some(Box::new(StoreKillSwitchGate::open(store, ks_verifier, now)?)
+                            as Box<dyn KillSwitchGate>)
+                    } else {
+                        None
+                    };
+                    (SecretString::new(raw_secret), gate)
+                } else {
+                    bail!("either --secret (vault custody) or --secret-env must be specified");
+                };
+
             let redactor = Redactor::from_secrets(&[&credential]);
 
             let mut executor = HttpPackExecutor::new(
@@ -310,6 +498,7 @@ pub fn mcp(cmd: McpCmd) -> Result<()> {
                 executor,
                 approver: FailClosedStepUpApprover,
                 redactor: Some(redactor),
+                kill_switch,
             };
 
             let stdin = io::stdin();
@@ -328,6 +517,334 @@ pub fn mcp(cmd: McpCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+pub fn key(cmd: KeyCmd) -> Result<()> {
+    match cmd {
+        KeyCmd::Generate {
+            out,
+            pub_out,
+            force,
+        } => keys::generate_signing_key(&out, pub_out.as_deref(), force),
+        KeyCmd::Pubkey { key } => keys::print_pubkey(&key),
+    }
+}
+
+pub struct DoctorArgs {
+    pub packs: Vec<String>,
+    pub lease: Option<PathBuf>,
+    pub owner_pubkey_b64: Option<String>,
+    pub owner_pubkey_file: Option<PathBuf>,
+    pub secret: Option<String>,
+    pub tenant: String,
+    pub vault: String,
+    pub receipts: Option<PathBuf>,
+    pub checkpoint: Option<PathBuf>,
+    pub daemon_pubkey_b64: Option<String>,
+}
+
+pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
+    let now = Utc::now();
+    let mut checks: Vec<Value> = Vec::new();
+    let mut all_ok = true;
+
+    let mut record = |name: &str, ok: bool, detail: Value| {
+        if !ok {
+            all_ok = false;
+        }
+        checks.push(json!({
+            "name": name,
+            "ok": ok,
+            "detail": detail,
+        }));
+    };
+
+    // 1. Private key files & public keys in --keys-dir
+    for fname in [
+        "master.key",
+        "token_pepper.key",
+        "approver.ed25519",
+        "killswitch.ed25519",
+    ] {
+        let p = opts.keys_dir.join(fname);
+        match keys::verify_private_acl(&p) {
+            Ok(()) => record(
+                &format!("key_acl:{fname}"),
+                true,
+                json!({ "path": p.display().to_string(), "acl": "owner_only" }),
+            ),
+            Err(err) => record(
+                &format!("key_acl:{fname}"),
+                false,
+                json!({ "path": p.display().to_string(), "error": err.to_string() }),
+            ),
+        }
+    }
+    for fname in ["approver.pub", "killswitch.pub"] {
+        let p = opts.keys_dir.join(fname);
+        let res = keys::read_public_key(&p).and_then(|s| parse_verifying_key(s.expose()));
+        match res {
+            Ok(_) => record(
+                &format!("pubkey:{fname}"),
+                true,
+                json!({ "path": p.display().to_string() }),
+            ),
+            Err(err) => record(
+                &format!("pubkey:{fname}"),
+                false,
+                json!({ "path": p.display().to_string(), "error": err.to_string() }),
+            ),
+        }
+    }
+
+    // 2. Vault database, audit chain, and signed kill switch
+    let mut opened_store: Option<SqliteStore> = None;
+    if fs::symlink_metadata(&opts.db).is_ok_and(|m| m.is_file()) {
+        match SqliteStore::open(&opts.db) {
+            Ok(store) => {
+                match store.verify_audit_chain() {
+                    Ok(report) => record(
+                        "vault_audit_chain",
+                        report.valid,
+                        json!({
+                            "db": opts.db.display().to_string(),
+                            "entries_checked": report.entries_checked,
+                            "head_hash": report.head_hash,
+                            "first_corrupt_id": report.first_corrupt_id,
+                        }),
+                    ),
+                    Err(err) => record(
+                        "vault_audit_chain",
+                        false,
+                        json!({ "error": err.to_string() }),
+                    ),
+                }
+                match keys::killswitch_verifier(opts) {
+                    Ok(verifier) => match store.get_killswitch() {
+                        Ok(Some(signed)) => {
+                            match verifier.verify(&signed, signed.payload.seq, now) {
+                                Ok(effective_level) => record(
+                                    "vault_killswitch",
+                                    effective_level == 0,
+                                    json!({
+                                        "effective_level": effective_level,
+                                        "payload_level": signed.payload.level,
+                                        "seq": signed.payload.seq,
+                                        "reason": signed.payload.reason,
+                                    }),
+                                ),
+                                Err(err) => record(
+                                    "vault_killswitch",
+                                    false,
+                                    json!({ "error": err.to_string() }),
+                                ),
+                            }
+                        }
+                        Ok(None) => record(
+                            "vault_killswitch",
+                            false,
+                            json!({ "error": "killswitch_state row is missing (fail closed)" }),
+                        ),
+                        Err(err) => record(
+                            "vault_killswitch",
+                            false,
+                            json!({ "error": err.to_string() }),
+                        ),
+                    },
+                    Err(err) => record(
+                        "vault_killswitch",
+                        false,
+                        json!({ "error": err.to_string() }),
+                    ),
+                }
+                opened_store = Some(store);
+            }
+            Err(err) => record(
+                "vault_db",
+                false,
+                json!({ "db": opts.db.display().to_string(), "error": err.to_string() }),
+            ),
+        }
+    } else {
+        record(
+            "vault_db",
+            false,
+            json!({ "db": opts.db.display().to_string(), "error": "vault database does not exist" }),
+        );
+    }
+
+    // 3. Optional capability packs validation
+    let mut validated_packs: Vec<CapabilityPack> = Vec::new();
+    for pack_arg in &args.packs {
+        match load_pack(pack_arg).and_then(|p| {
+            p.validate(&p.origin)?;
+            Ok(p)
+        }) {
+            Ok(p) => {
+                record(
+                    &format!("pack:{}", p.id),
+                    true,
+                    json!({
+                        "origin": p.origin,
+                        "version": p.version,
+                        "operations_count": p.operations.len(),
+                    }),
+                );
+                validated_packs.push(p);
+            }
+            Err(err) => record(
+                &format!("pack:{pack_arg}"),
+                false,
+                json!({ "error": err.to_string() }),
+            ),
+        }
+    }
+
+    // 4. Optional secret metadata & pack origin-pin check (never decrypts!)
+    if let Some(secret_name) = &args.secret {
+        if let Some(store) = &opened_store {
+            match (
+                validate_slug(&args.tenant, "tenant"),
+                validate_slug(&args.vault, "vault"),
+                SecretName::parse(secret_name),
+            ) {
+                (Ok(t), Ok(v), Ok(sn)) => match store.get_secret_record(&t, &v, sn.as_str()) {
+                    Ok(rec) => {
+                        let pin_ok = destination_pin_hash(&rec.meta.allowed_targets)
+                            == rec.destination_pin_hash;
+                        record(
+                            &format!("secret_meta:{}", rec.meta.name),
+                            pin_ok,
+                            json!({
+                                "tenant": rec.meta.tenant,
+                                "vault": rec.meta.vault,
+                                "version": rec.meta.version,
+                                "fingerprint": rec.meta.fingerprint,
+                                "allowed_targets": rec.meta.allowed_targets,
+                                "destination_pin_valid": pin_ok,
+                            }),
+                        );
+                        for p in &validated_packs {
+                            match verify_secret_origin_binding(&rec, p) {
+                                Ok(target) => record(
+                                    &format!("secret_origin_pin:{}:{}", rec.meta.name, p.id),
+                                    true,
+                                    json!({ "bound_target": target, "origin": p.origin }),
+                                ),
+                                Err(err) => record(
+                                    &format!("secret_origin_pin:{}:{}", rec.meta.name, p.id),
+                                    false,
+                                    json!({ "error": err.to_string() }),
+                                ),
+                            }
+                        }
+                    }
+                    Err(err) => record(
+                        &format!("secret_meta:{secret_name}"),
+                        false,
+                        json!({ "error": err.to_string() }),
+                    ),
+                },
+                _ => record(
+                    &format!("secret_meta:{secret_name}"),
+                    false,
+                    json!({ "error": "invalid tenant, vault, or secret name" }),
+                ),
+            }
+        } else {
+            record(
+                &format!("secret_meta:{secret_name}"),
+                false,
+                json!({ "error": "vault database unavailable" }),
+            );
+        }
+    }
+
+    // 5. Optional lease verification
+    if let Some(lease_path) = &args.lease {
+        let default_owner_pub = opts.keys_dir.join("approver.pub");
+        let owner_key_res = match (
+            args.owner_pubkey_b64.as_deref(),
+            args.owner_pubkey_file.as_deref(),
+        ) {
+            (Some(b64), None) => parse_verifying_key(b64),
+            (None, Some(path)) => keys::read_public_key(path)
+                .and_then(|s| parse_verifying_key(s.expose())),
+            (None, None) => keys::read_public_key(&default_owner_pub)
+                .and_then(|s| parse_verifying_key(s.expose())),
+            (Some(_), Some(_)) => bail!("conflicting owner pubkey flags"),
+        };
+        let lease_res = owner_key_res.and_then(|owner_key| {
+            let raw = fs::read_to_string(lease_path)
+                .with_context(|| format!("failed to read {}", lease_path.display()))?;
+            let signed: SignedLease =
+                serde_json::from_str(&raw).context("invalid SignedLease JSON")?;
+            let effective = signed.verify(&owner_key, now)?;
+            Ok(effective)
+        });
+        match lease_res {
+            Ok(effective) => record(
+                "lease",
+                true,
+                json!({
+                    "lease_id": effective.spec().lease_id,
+                    "principal": effective.spec().principal,
+                    "delegation_depth": effective.delegation_depth(),
+                    "expires_at": effective.spec().expires_at,
+                }),
+            ),
+            Err(err) => record("lease", false, json!({ "error": err.to_string() })),
+        }
+    }
+
+    // 6. Optional receipts & checkpoint verification
+    if let Some(receipts_path) = &args.receipts {
+        let res = (|| -> Result<(usize, bool)> {
+            let daemon_b64 = args
+                .daemon_pubkey_b64
+                .as_deref()
+                .context("--daemon-pubkey-b64 is required when verifying --receipts")?;
+            let daemon_key = parse_verifying_key(daemon_b64)?;
+            let raw = fs::read_to_string(receipts_path)
+                .with_context(|| format!("failed to read {}", receipts_path.display()))?;
+            let list: Vec<ActionReceipt> = if raw.trim_start().starts_with('[') {
+                serde_json::from_str(&raw).context("invalid ActionReceipt[] JSON")?
+            } else {
+                PersistentReceiptStore::load_from_file(receipts_path)?
+            };
+            let cp = match &args.checkpoint {
+                Some(path) => Some(PersistentReceiptStore::load_checkpoint(path)?),
+                None => None,
+            };
+            verify_receipt_chain(&list, &daemon_key, cp.as_ref())?;
+            Ok((list.len(), cp.is_some()))
+        })();
+        match res {
+            Ok((count, cp_checked)) => record(
+                "receipts",
+                true,
+                json!({
+                    "receipts_verified": count,
+                    "checkpoint_checked": cp_checked,
+                }),
+            ),
+            Err(err) => record("receipts", false, json!({ "error": err.to_string() })),
+        }
+    }
+
+    let custody = SameUidCustody::new([0u8; 32]);
+    let win_desc = WindowsServiceDescriptor::default();
+    print_json(&json!({
+        "ok": all_ok,
+        "platform": {
+            "os": std::env::consts::OS,
+            "active_assurance": format!("{:?}", custody.assurance_level()),
+            "windows_service_account": win_desc.principal,
+        },
+        "checks": checks,
+    }))?;
+    ensure!(all_ok, "bulkhead doctor reported one or more failing checks");
+    Ok(())
 }
 
 pub fn service(cmd: ServiceCmd) -> Result<()> {

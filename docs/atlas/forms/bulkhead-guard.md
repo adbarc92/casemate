@@ -3,8 +3,8 @@ form: bulkhead-guard
 owner: alex
 status: active
 globs: ["crates/bulkhead-guard/**"]
-level: E1
-last-drill: never
+level: E2
+last-drill: 2027-01-01
 ---
 
 ## Purpose
@@ -28,7 +28,7 @@ I2: `is_ip_blocked()` and `resolve_and_validate()` reject loopback, RFC1918, lin
 ## Gates
 | ID | Guards | Mode |
 |----|--------|------|
-| guard.G1 | I1, I2 | shadow |
+| guard.G1 | I1, I2 | block |
 
 ## Unenforced
 None.

@@ -1,0 +1,162 @@
+# Bulkhead Audited Capability Pack — Cloudflare Workers, Pages & KV Safe Cutover
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Separates unattended read/KV operations from step-up worker secret rotation, while
+# denying destructive script/project deletion and API token minting by default.
+
+id = "cloudflare-deploy"
+version = "2.0.0"
+trust_tier = "AuditedRegistry"
+origin = "https://api.cloudflare.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "cloudflare.workers.scripts.list"
+method = "GET"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id"]
+response_projection = [
+  "success",
+  "result[].id",
+  "result[].etag",
+  "result[].modified_on",
+]
+deny_capability_urls = true
+resource_template = "cf-account:{account_id}"
+
+[[operations]]
+id = "cloudflare.workers.script.metadata"
+method = "GET"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "script_name"]
+response_projection = [
+  "success",
+  "result.id",
+  "result.etag",
+  "result.modified_on",
+]
+deny_capability_urls = true
+resource_template = "cf-worker:{account_id}/{script_name}"
+
+[[operations]]
+id = "cloudflare.workers.secrets.put"
+method = "PUT"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}/secrets"
+risk_class = "Mutating"
+step_up = true
+denied_by_default = false
+allowed_params = ["account_id", "script_name", "body"]
+response_projection = ["success", "result.name", "result.type"]
+deny_capability_urls = true
+resource_template = "cf-worker:{account_id}/{script_name}"
+allowed_body_fields = ["name", "text", "type"]
+pinned_body = { type = "secret_text" }
+
+[[operations]]
+id = "cloudflare.pages.deployments.list"
+method = "GET"
+path_template = "/client/v4/accounts/{account_id}/pages/projects/{project_name}/deployments"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "project_name", "page", "per_page"]
+query_params = ["page", "per_page"]
+response_projection = [
+  "success",
+  "result[].id",
+  "result[].environment",
+  "result[].url",
+  "result[].created_on",
+  "result[].latest_stage.status",
+]
+deny_capability_urls = true
+resource_template = "cf-pages:{account_id}/{project_name}"
+
+[[operations]]
+id = "cloudflare.pages.deployments.get"
+method = "GET"
+path_template = "/client/v4/accounts/{account_id}/pages/projects/{project_name}/deployments/{deployment_id}"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "project_name", "deployment_id"]
+response_projection = [
+  "success",
+  "result.id",
+  "result.environment",
+  "result.url",
+  "result.created_on",
+  "result.latest_stage.status",
+]
+deny_capability_urls = true
+resource_template = "cf-pages:{account_id}/{project_name}"
+
+[[operations]]
+id = "cloudflare.kv.namespaces.list"
+method = "GET"
+path_template = "/client/v4/accounts/{account_id}/storage/kv/namespaces"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "page", "per_page"]
+query_params = ["page", "per_page"]
+response_projection = [
+  "success",
+  "result[].id",
+  "result[].title",
+]
+deny_capability_urls = true
+resource_template = "cf-account:{account_id}"
+
+[[operations]]
+id = "cloudflare.kv.values.write"
+method = "PUT"
+path_template = "/client/v4/accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{key_name}"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["account_id", "namespace_id", "key_name", "body"]
+response_projection = ["success"]
+deny_capability_urls = true
+body_encoding = "RawText"
+resource_template = "cf-kv:{account_id}/{namespace_id}"
+
+# Destructive deletions and token minting remain denied by default.
+
+[[operations]]
+id = "cloudflare.workers.scripts.delete"
+method = "DELETE"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "cloudflare.pages.projects.delete"
+method = "DELETE"
+path_template = "/client/v4/accounts/{account_id}/pages/projects/{project_name}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "cloudflare.tokens.create"
+method = "POST"
+path_template = "/client/v4/user/tokens"
+risk_class = "MintsCredential"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true

@@ -81,20 +81,31 @@ fn concurrency_100_threads_exact_lease_budget_enforcement() {
     assert_eq!(evaluator.remaining_budget("github.pr.read"), Some(0));
 }
 
+fn generate_private_key(path: &std::path::Path) -> String {
+    let out = bin()
+        .args(["key", "generate", "--out", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "key generate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    parsed["pubkey_b64"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
     let dir = tempfile::tempdir().unwrap();
-    let owner = SigningKey::from_bytes(&[51; 32]);
-    let agent_a = SigningKey::from_bytes(&[52; 32]);
     let agent_b = SigningKey::from_bytes(&[53; 32]);
-    let daemon = SigningKey::from_bytes(&[54; 32]);
 
     let owner_key_path = dir.path().join("owner.key");
     let agent_a_key_path = dir.path().join("agent_a.key");
     let daemon_key_path = dir.path().join("daemon.key");
-    fs::write(&owner_key_path, STANDARD.encode(owner.to_bytes())).unwrap();
-    fs::write(&agent_a_key_path, STANDARD.encode(agent_a.to_bytes())).unwrap();
-    fs::write(&daemon_key_path, STANDARD.encode(daemon.to_bytes())).unwrap();
+    let owner_pub_b64 = generate_private_key(&owner_key_path);
+    let agent_a_pub_b64 = generate_private_key(&agent_a_key_path);
+    let daemon_pub_b64 = generate_private_key(&daemon_key_path);
 
     let now = Utc::now();
     let spec = LeaseSpec {
@@ -138,7 +149,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
             "--owner-key",
             owner_key_path.to_str().unwrap(),
             "--holder-pubkey-b64",
-            &STANDARD.encode(agent_a.verifying_key().as_bytes()),
+            &agent_a_pub_b64,
             "--out",
             root_lease_path.to_str().unwrap(),
         ])
@@ -236,7 +247,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
             "--lease",
             child_lease_path.to_str().unwrap(),
             "--owner-pubkey-b64",
-            &STANDARD.encode(owner.verifying_key().as_bytes()),
+            &owner_pub_b64,
             "--daemon-key",
             daemon_key_path.to_str().unwrap(),
             "--secret-env",
@@ -323,7 +334,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
             "--receipts",
             receipts_path.to_str().unwrap(),
             "--daemon-pubkey-b64",
-            &STANDARD.encode(daemon.verifying_key().as_bytes()),
+            &daemon_pub_b64,
             "--checkpoint",
             checkpoint_path.to_str().unwrap(),
         ])

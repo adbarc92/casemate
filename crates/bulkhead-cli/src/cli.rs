@@ -175,6 +175,42 @@ pub enum Command {
     /// Verify Ed25519-signed receipt chains and independent truncation checkpoints.
     #[command(subcommand)]
     Receipt(ReceiptCmd),
+    /// Generate or inspect Ed25519 signing keys with private-ACL custody.
+    #[command(subcommand)]
+    Key(KeyCmd),
+    /// Verify vault keys, private ACLs, audit chain, kill switch, packs, leases, and receipts.
+    Doctor {
+        /// Optional capability pack(s) to validate (built-in name or TOML path).
+        #[arg(long = "pack")]
+        packs: Vec<String>,
+        /// Optional SignedLease JSON file to verify.
+        #[arg(long)]
+        lease: Option<PathBuf>,
+        /// Base64 Ed25519 public key for --lease verification.
+        #[arg(long, conflicts_with = "owner_pubkey_file")]
+        owner_pubkey_b64: Option<String>,
+        /// Path to a file containing the base64 Ed25519 public key for --lease verification.
+        #[arg(long, conflicts_with = "owner_pubkey_b64")]
+        owner_pubkey_file: Option<PathBuf>,
+        /// Optional vault secret name to check metadata & origin pin (never decrypts).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Vault tenant slug (used with --secret).
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Logical vault slug (used with --secret).
+        #[arg(long, default_value = "default")]
+        vault: String,
+        /// Optional JSONL receipt chain file to verify.
+        #[arg(long)]
+        receipts: Option<PathBuf>,
+        /// Optional ReceiptCheckpoint JSON file to verify against --receipts.
+        #[arg(long, requires = "receipts")]
+        checkpoint: Option<PathBuf>,
+        /// Base64 Ed25519 daemon public key for --receipts verification.
+        #[arg(long, requires = "receipts")]
+        daemon_pubkey_b64: Option<String>,
+    },
     /// Opt-in legacy RootDisclosed pinned runner with multi-encoding stdout/stderr redaction.
     Run {
         /// Explicit opt-in acknowledging RootDisclosed (accident-proof only) semantics.
@@ -353,14 +389,45 @@ pub enum McpCmd {
         #[arg(long)]
         lease: PathBuf,
         /// Base64 Ed25519 public key of the trusted lease owner.
-        #[arg(long)]
-        owner_pubkey_b64: String,
-        /// Path to the daemon Ed25519 signing key for ActionReceipts.
+        #[arg(
+            long,
+            required_unless_present = "owner_pubkey_file",
+            conflicts_with = "owner_pubkey_file"
+        )]
+        owner_pubkey_b64: Option<String>,
+        /// Path to a file containing the base64 Ed25519 public key of the trusted lease owner.
+        #[arg(
+            long,
+            required_unless_present = "owner_pubkey_b64",
+            conflicts_with = "owner_pubkey_b64"
+        )]
+        owner_pubkey_file: Option<PathBuf>,
+        /// Path to the daemon Ed25519 signing key for ActionReceipts (private ACL enforced).
         #[arg(long)]
         daemon_key: PathBuf,
-        /// Environment variable holding the upstream credential (injected on the wire only).
+        /// Vault secret name to load from --db + --keys-dir (preferred: zero raw secret in caller env).
+        #[arg(
+            long,
+            required_unless_present = "secret_env",
+            conflicts_with = "secret_env"
+        )]
+        secret: Option<String>,
+        /// Vault tenant slug (used with --secret).
+        #[arg(long, default_value = "default", requires = "secret")]
+        tenant: String,
+        /// Logical vault slug inside --db (used with --secret).
+        #[arg(long, default_value = "default", requires = "secret")]
+        vault: String,
+        /// Legacy/test fallback: environment variable holding the upstream credential.
+        #[arg(
+            long,
+            required_unless_present = "secret",
+            conflicts_with = "secret"
+        )]
+        secret_env: Option<String>,
+        /// Enforce the signed kill switch from --db + --keys-dir even in --secret-env mode.
         #[arg(long)]
-        secret_env: String,
+        enforce_killswitch: bool,
         /// Optional JSONL file to persist signed ActionReceipts.
         #[arg(long)]
         receipts_file: Option<PathBuf>,
@@ -370,6 +437,28 @@ pub enum McpCmd {
         /// Offline E2E only: loopback HTTP base URL (e.g. http://127.0.0.1:18080).
         #[arg(long)]
         loopback_override: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum KeyCmd {
+    /// Generate a fresh Ed25519 signing key with owner-only file ACLs.
+    Generate {
+        /// Destination path for the private Ed25519 signing key.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional path to write the base64 Ed25519 public key.
+        #[arg(long)]
+        pub_out: Option<PathBuf>,
+        /// Overwrite existing file(s).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the key_id and base64 public key for a private Ed25519 signing key.
+    Pubkey {
+        /// Path to the private Ed25519 signing key (private ACL enforced).
+        #[arg(long)]
+        key: PathBuf,
     },
 }
 

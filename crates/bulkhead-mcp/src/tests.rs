@@ -62,6 +62,7 @@ fn server(now: DateTime<Utc>, approve: bool) -> Server {
         journal: ReceiptJournal::new(key(3)), executor: Github(Cell::new(0)),
         approver: DeterministicTestApprover::new(approve),
         redactor: Some(Redactor::from_secrets(&[&SecretString::new(SECRET.into())])),
+        kill_switch: None,
     }
 }
 
@@ -236,4 +237,69 @@ fn adopt_reports_names_and_posture_only() {
     assert!(!format!("{report:?}").contains(SECRET));
     let config:Value=serde_json::from_str(&report.suggested_mcp_config_json).unwrap();
     assert_eq!(config["mcpServers"]["bulkhead"],json!({"command":"bulkhead","args":["mcp","serve"]}));
+}
+
+#[test]
+fn mcp_kill_switch_gate_blocks_dynamically_by_risk_class_and_preserves_budget() {
+    use bulkhead_packs::PackRiskClass;
+    use std::sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    };
+
+    struct LevelGate(Arc<AtomicU8>);
+    impl KillSwitchGate for LevelGate {
+        fn check_operation(&self, op: &PackOperation, _now: DateTime<Utc>) -> Result<(), McpError> {
+            let lvl = self.0.load(Ordering::SeqCst);
+            let is_read = op.risk_class == PackRiskClass::ReadOnly
+                && matches!(op.method.as_str(), "GET" | "HEAD");
+            let block_level = if is_read { 2 } else { 1 };
+            if lvl >= block_level {
+                return Err(McpError::KillSwitchActive);
+            }
+            Ok(())
+        }
+    }
+
+    let now = Utc::now();
+    let level = Arc::new(AtomicU8::new(0));
+    let mut s = server(now, true);
+    s.kill_switch = Some(Box::new(LevelGate(level.clone())));
+
+    // Level 0: read succeeds.
+    let ok_read = call(&mut s, now, READ, json!({"resource": REPO, "pull_number": 7}));
+    assert_eq!(ok_read["result"]["isError"], false);
+    assert_eq!(s.executor.0.get(), 1);
+
+    // Level 1: writes blocked (-32003), reads still allowed.
+    level.store(1, Ordering::SeqCst);
+    let blocked_write = call(&mut s, now, REVIEW, json!({"resource": REPO, "params": {"event": "APPROVE", "body": "ok"}}));
+    assert_eq!(blocked_write["error"]["code"], -32003);
+    assert_eq!(s.executor.0.get(), 1);
+    let allowed_read = call(&mut s, now, READ, json!({"resource": REPO, "pull_number": 8}));
+    assert_eq!(allowed_read["result"]["isError"], false);
+    assert_eq!(s.executor.0.get(), 2);
+
+    // Level 2: reads also blocked (-32003); does not spend budget or call executor.
+    level.store(2, Ordering::SeqCst);
+    let blocked_read = call(&mut s, now, READ, json!({"resource": REPO, "pull_number": 9}));
+    assert_eq!(blocked_read["error"]["code"], -32003);
+    assert_eq!(s.executor.0.get(), 2);
+
+    // Lowering back to 0 allows the write (proving level-1 block did not burn its budget).
+    level.store(0, Ordering::SeqCst);
+    let ok_write = call(&mut s, now, REVIEW, json!({"resource": REPO, "params": {"event": "APPROVE", "body": "ok"}}));
+    assert_eq!(ok_write["result"]["isError"], false);
+    assert_eq!(s.executor.0.get(), 3);
+
+    check_chain(
+        &s.journal,
+        &[
+            ActionDecision::Allowed,
+            ActionDecision::Denied,
+            ActionDecision::Allowed,
+            ActionDecision::Denied,
+            ActionDecision::StepUpApproved,
+        ],
+    );
 }

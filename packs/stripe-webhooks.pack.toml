@@ -1,0 +1,141 @@
+# Bulkhead Audited Capability Pack — Stripe Webhook Endpoints & Event Telemetry
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Positive projection intentionally omits Stripe's one-time webhook signing `secret` (`whsec_*`)
+# on create responses so signing material never leaks into agent transcripts.
+
+id = "stripe-webhooks"
+version = "2.0.0"
+trust_tier = "AuditedRegistry"
+origin = "https://api.stripe.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "stripe.webhook_endpoints.list"
+method = "GET"
+path_template = "/v1/webhook_endpoints"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["limit", "starting_after"]
+query_params = ["limit", "starting_after"]
+response_projection = [
+  "data[].id",
+  "data[].url",
+  "data[].status",
+  "data[].api_version",
+  "data[].livemode",
+  "has_more",
+]
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.webhook_endpoints.read"
+method = "GET"
+path_template = "/v1/webhook_endpoints/{endpoint_id}"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["endpoint_id"]
+response_projection = [
+  "id",
+  "url",
+  "status",
+  "api_version",
+  "livemode",
+  "enabled_events[]",
+]
+deny_capability_urls = true
+resource_template = "stripe-webhook:{endpoint_id}"
+
+[[operations]]
+id = "stripe.webhook_endpoints.create"
+method = "POST"
+path_template = "/v1/webhook_endpoints"
+risk_class = "ExternalVisible"
+step_up = true
+denied_by_default = false
+allowed_params = ["body", "idempotency_key"]
+response_projection = [
+  "id",
+  "url",
+  "status",
+  "api_version",
+  "livemode",
+]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["url", "enabled_events", "description", "metadata", "api_version"]
+
+[[operations]]
+id = "stripe.webhook_endpoints.update"
+method = "POST"
+path_template = "/v1/webhook_endpoints/{endpoint_id}"
+risk_class = "Mutating"
+step_up = true
+denied_by_default = false
+allowed_params = ["endpoint_id", "body"]
+response_projection = [
+  "id",
+  "url",
+  "status",
+  "livemode",
+]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+resource_template = "stripe-webhook:{endpoint_id}"
+allowed_body_fields = ["url", "enabled_events", "description", "disabled", "metadata"]
+
+[[operations]]
+id = "stripe.events.list"
+method = "GET"
+path_template = "/v1/events"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["limit", "starting_after", "type"]
+query_params = ["limit", "starting_after", "type"]
+response_projection = [
+  "data[].id",
+  "data[].type",
+  "data[].created",
+  "data[].livemode",
+  "data[].pending_webhooks",
+  "has_more",
+]
+deny_capability_urls = true
+
+# Explicitly denied destructive and fund-movement operations.
+
+[[operations]]
+id = "stripe.webhook_endpoints.delete"
+method = "DELETE"
+path_template = "/v1/webhook_endpoints/{endpoint_id}"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.payouts.create"
+method = "POST"
+path_template = "/v1/payouts"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.transfers.create"
+method = "POST"
+path_template = "/v1/transfers"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true

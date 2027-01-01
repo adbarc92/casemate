@@ -16,6 +16,12 @@ pub trait PackExecutor {
     fn execute(&self, op: &PackOperation, resource: &str, args: &Value) -> Result<Value, McpError>;
 }
 
+/// Host kill-switch gate evaluated on every `tools/call` before lease authorization
+/// or upstream execution.
+pub trait KillSwitchGate {
+    fn check_operation(&self, op: &PackOperation, now: DateTime<Utc>) -> Result<(), McpError>;
+}
+
 pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
     pub pack: CapabilityPack,
     pub evaluator: LeaseEvaluator,
@@ -23,6 +29,7 @@ pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
     pub executor: E,
     pub approver: A,
     pub redactor: Option<Redactor>,
+    pub kill_switch: Option<Box<dyn KillSwitchGate>>,
 }
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
@@ -110,6 +117,8 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
             }
             Err(McpError::Pack(PackError::CapabilityUrlBlocked)) =>
                 rpc_error(id,-32002,"Capability URL blocked"),
+            Err(McpError::KillSwitchActive) =>
+                rpc_error(id,-32003,"Kill switch active"),
             Err(_) => rpc_error(id,-32000,"Operation denied"),
         };
         Some(reply.to_string())
@@ -166,6 +175,9 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
             .ok_or_else(||McpError::OperationDenied("unavailable tool".into()))?;
         if self.evaluator.effective().spec().contract != CustodyContract::Brokered {
             return Err(McpError::OperationDenied("requires Brokered".into()));
+        }
+        if let Some(gate) = &self.kill_switch {
+            gate.check_operation(op, now)?;
         }
         let args = tool_args(op,resource,arguments)?;
         let auth = self.evaluator.authorize(name,resource,now)?;

@@ -30,9 +30,38 @@ pub async fn run(opts: Options, cmd: Command) -> Result<()> {
         Command::Adopt { dir, apply } => return v2::adopt(&dir, apply),
         Command::Pack(pack_cmd) => return v2::pack(pack_cmd),
         Command::Lease(lease_cmd) => return v2::lease(lease_cmd),
-        Command::Mcp(mcp_cmd) => return v2::mcp(mcp_cmd),
+        Command::Mcp(mcp_cmd) => return v2::mcp(&opts, mcp_cmd),
         Command::Service(service_cmd) => return v2::service(service_cmd),
         Command::Receipt(receipt_cmd) => return v2::receipt(receipt_cmd),
+        Command::Key(key_cmd) => return v2::key(key_cmd),
+        Command::Doctor {
+            packs,
+            lease,
+            owner_pubkey_b64,
+            owner_pubkey_file,
+            secret,
+            tenant,
+            vault,
+            receipts,
+            checkpoint,
+            daemon_pubkey_b64,
+        } => {
+            return v2::doctor(
+                &opts,
+                v2::DoctorArgs {
+                    packs,
+                    lease,
+                    owner_pubkey_b64,
+                    owner_pubkey_file,
+                    secret,
+                    tenant,
+                    vault,
+                    receipts,
+                    checkpoint,
+                    daemon_pubkey_b64,
+                },
+            );
+        }
         Command::Run {
             root_disclosed_opt_in,
             exe,

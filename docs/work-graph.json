@@ -1,7 +1,7 @@
 {
   "repo": "bulkhead",
   "roadmap": "docs/PHILOSOPHY-AND-DECISIONS.md",
-  "built_from": "44a5016",
+  "built_from": "b7faccc",
   "updated": "2027-01-01",
   "constraints": [
     {
@@ -83,7 +83,7 @@
       "id": "B-v2-3-vault-backed-mcp",
       "title": "Wire bulkhead mcp serve directly into write-only SQLite vault (--vault/--secret) + allowed_targets origin pin + signed kill-switch enforcement",
       "kind": "task",
-      "status": "todo",
+      "status": "done",
       "exec_class": "autonomous",
       "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
       "deps": [
@@ -107,7 +107,7 @@
       "id": "B-v2-3-key-ergonomics",
       "title": "Enforce keys.rs private-ACL checks in v2.rs and ship `bulkhead key generate`, `bulkhead key pubkey`, and `bulkhead doctor`",
       "kind": "task",
-      "status": "todo",
+      "status": "done",
       "exec_class": "autonomous",
       "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
       "deps": [
@@ -129,7 +129,7 @@
       "id": "B-v2-3-packs-and-atlas-block",
       "title": "Ship Cloudflare deploy & Stripe webhook packs, test all packs/ TOMLs in cargo test, add bulkhead-mcp Atlas Form, and promote Atlas gates to block mode",
       "kind": "task",
-      "status": "todo",
+      "status": "done",
       "exec_class": "autonomous",
       "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
       "deps": [

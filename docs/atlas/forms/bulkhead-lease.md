@@ -3,8 +3,8 @@ form: bulkhead-lease
 owner: alex
 status: active
 globs: ["crates/bulkhead-lease/**"]
-level: E1
-last-drill: never
+level: E2
+last-drill: 2027-01-01
 ---
 
 ## Purpose
@@ -29,7 +29,7 @@ I3: `verify_receipt_chain()` rejects any tampered entry, reordered link, or log 
 ## Gates
 | ID | Guards | Mode |
 |----|--------|------|
-| lease.G1 | I1, I2, I3 | shadow |
+| lease.G1 | I1, I2, I3 | block |
 
 ## Unenforced
 None.
