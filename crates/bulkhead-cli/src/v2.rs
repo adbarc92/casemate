@@ -67,10 +67,13 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
 
 /// Enforce owner-bound destination pinning between a vault secret record and a CapabilityPack origin.
 /// Verifies both the stored `destination_pin_hash` integrity and an exact `http:<canonical-host>`
-/// match with default HTTPS port (443) only.
+/// match with default HTTPS port (443) only. When `loopback_override` is requested in vault mode,
+/// the secret MUST ALSO be explicitly owner-pinned to `http:127.0.0.1` (fail closed before decrypt),
+/// and the returned audit target honestly reflects `http:127.0.0.1`.
 fn verify_secret_origin_binding(
     rec: &StoredSecretRecord,
     pack: &CapabilityPack,
+    loopback_override: Option<&str>,
 ) -> Result<String> {
     let computed_pin = destination_pin_hash(&rec.meta.allowed_targets);
     ensure!(
@@ -106,6 +109,27 @@ fn verify_secret_origin_binding(
     );
     let canonical_origin = format!("https://{}", host.as_str());
     pack.validate(&canonical_origin)?;
+    if let Some(raw_override) = loopback_override {
+        let port_str = raw_override
+            .strip_prefix("http://127.0.0.1:")
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vault mode --loopback-override only permits explicit http://127.0.0.1:<port>"
+                )
+            })?;
+        ensure!(
+            !port_str.is_empty()
+                && port_str.bytes().all(|b| b.is_ascii_digit())
+                && port_str.parse::<u16>().unwrap_or(0) > 0,
+            "invalid --loopback-override port"
+        );
+        ensure!(
+            rec.meta.allowed_targets.iter().any(|t| t == "http:127.0.0.1"),
+            "vault secret '{}' is not pinned to loopback target 'http:127.0.0.1'; refusing --loopback-override",
+            rec.meta.name
+        );
+        return Ok("http:127.0.0.1".into());
+    }
     Ok(expected_target)
 }
 
@@ -405,7 +429,11 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                     let gate = StoreKillSwitchGate::open(store.clone(), ks_verifier, now)?;
 
                     let rec = store.get_secret_record(&tenant, &vault, secret_name.as_str())?;
-                    let bound_target = verify_secret_origin_binding(&rec, &loaded_pack)?;
+                    let bound_target = verify_secret_origin_binding(
+                        &rec,
+                        &loaded_pack,
+                        loopback_override.as_deref(),
+                    )?;
 
                     let owner = SecretOwner {
                         tenant: &rec.meta.tenant,
@@ -790,7 +818,7 @@ pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
                             }),
                         );
                         for p in &validated_packs {
-                            match verify_secret_origin_binding(&rec, p) {
+                            match verify_secret_origin_binding(&rec, p, None) {
                                 Ok(target) => record(
                                     &format!("secret_origin_pin:{}:{}", rec.meta.name, p.id),
                                     true,

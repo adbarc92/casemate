@@ -100,7 +100,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
     assert_eq!(pub_json["pubkey_b64"], daemon_pub_b64);
     assert!(!pub_json.to_string().contains(daemon_priv_raw.trim()));
 
-    // 2. Seal secret into write-only SQLite vault via stdin, pinned to http:api.github.com.
+    // 2. Seal secret into write-only SQLite vault via stdin, pinned to http:api.github.com + http:127.0.0.1 for offline E2E.
     let vault_secret = "ghp_VAULT_ONLY_ZERO_CALLER_ENV_778899";
     let set_out = pipe_stdin(
         {
@@ -114,7 +114,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
                 "--vault",
                 "prod",
                 "--targets",
-                "http:api.github.com",
+                "http:api.github.com,http:127.0.0.1",
                 "--stdin",
             ]);
             c
@@ -338,7 +338,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["action"] == "mcp_session_open" && e["target"] == "http:api.github.com"));
+        .any(|e| e["action"] == "mcp_session_open" && e["target"] == "http:127.0.0.1"));
 
     // 9. Doctor reports NOT OK while kill switch is halted at level 2.
     let doc_halted = bin_clean(root)
@@ -523,6 +523,60 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
         "expected origin-pin error, got: {stderr}"
     );
     assert!(!stderr.contains("sk_test_NEVER_REDIRECT_TO_GITHUB"));
+
+    // Store a production-only GitHub secret (pinned ONLY to http:api.github.com, NOT http:127.0.0.1)
+    // and verify --loopback-override is REFUSED fail-closed before decryption!
+    let prod_set = pipe_stdin(
+        {
+            let mut c = bin_clean(root);
+            c.args([
+                "secret",
+                "set",
+                "GITHUB_PROD_ONLY",
+                "--tenant",
+                "kiln",
+                "--vault",
+                "prod",
+                "--targets",
+                "http:api.github.com",
+                "--stdin",
+            ]);
+            c
+        },
+        "ghp_PROD_ONLY_NEVER_SEND_TO_LOOPBACK",
+    );
+    assert!(prod_set.status.success());
+
+    let loopback_exfil = bin_clean(root)
+        .args([
+            "mcp",
+            "serve",
+            "--pack",
+            "github",
+            "--lease",
+            lease_path.to_str().unwrap(),
+            "--owner-pubkey-file",
+            "keys/approver.pub",
+            "--daemon-key",
+            daemon_key.to_str().unwrap(),
+            "--secret",
+            "GITHUB_PROD_ONLY",
+            "--tenant",
+            "kiln",
+            "--vault",
+            "prod",
+            "--loopback-override",
+            "http://127.0.0.1:18080",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !loopback_exfil.status.success(),
+        "production secret MUST NOT be redirectable to --loopback-override without explicit http:127.0.0.1 target pin"
+    );
+    let lb_stderr = String::from_utf8_lossy(&loopback_exfil.stderr);
+    assert!(lb_stderr.contains("not pinned to loopback target"));
+    assert!(!lb_stderr.contains("ghp_PROD_ONLY_NEVER_SEND_TO_LOOPBACK"));
 
     // Doctor also catches origin-pin mismatch.
     let doc_mismatch = bin_clean(root)
