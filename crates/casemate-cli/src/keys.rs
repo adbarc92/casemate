@@ -577,12 +577,19 @@ fn acquire_key_locks(paths: &[&Path]) -> Result<Vec<fs::File>> {
 }
 
 fn stage_backup_copy(path: &Path, private: bool) -> Result<Option<NamedTempFile>> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(None);
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("cannot inspect {} for backup", path.display())));
+        }
     };
-    if !meta.is_file() {
-        return Ok(None);
-    }
+    ensure!(
+        meta.is_file(),
+        "refusing to back up non-regular file {}",
+        path.display()
+    );
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -784,7 +791,12 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
 
     if let Err(mut err) = publish(staged, out, secret_b64.as_bytes(), force) {
         let mut rb_failures = Vec::new();
-        restore_destination(out, prev_priv_backup, true, &mut rb_failures);
+        // Only restore `out` when we backed up a prior key (`force` rotation);
+        // when `prev_priv_backup` is `None`, either `persist_noclobber` refused to
+        // touch a pre-existing file or `publish` already removed a non-private file.
+        if prev_priv_backup.is_some() {
+            restore_destination(out, prev_priv_backup, true, &mut rb_failures);
+        }
         if let Some((pub_path, pub_backup)) = prev_pub {
             restore_destination(pub_path, pub_backup, false, &mut rb_failures);
         }

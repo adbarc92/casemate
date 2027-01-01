@@ -317,11 +317,24 @@ impl FileDirStepUpApprover {
         impl Drop for ClaimCleanup {
             fn drop(&mut self) {
                 if self.restore_on_drop {
-                    // Only restore if no newer approval was written to the original path.
-                    if !self.original.exists() {
-                        let _ = fs::rename(&self.claimed, &self.original);
-                    } else {
-                        let _ = fs::remove_file(&self.claimed);
+                    // Atomic no-clobber restore: `hard_link` fails with `AlreadyExists` if a
+                    // newer approval was written to `original`, never overwriting it.
+                    match fs::hard_link(&self.claimed, &self.original) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&self.claimed);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            let _ = fs::remove_file(&self.claimed);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                claimed = %self.claimed.display(),
+                                original = %self.original.display(),
+                                "failed to restore transiently unreadable step-up approval"
+                            );
+                            let _ = fs::remove_file(&self.claimed);
+                        }
                     }
                     return;
                 }
