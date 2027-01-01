@@ -1,0 +1,16 @@
+# 0003 casemate-guard Form
+
+## Status
+Accepted (block mode)
+
+## Context
+`casemate-guard` is the last-line defense against credential exfiltration (multi-encoding streaming redaction) and SSRF (private/loopback/metadata IP rejection). Optimizations to the hot path (e.g. SIMD prefiltering) must never weaken coverage.
+
+## Decision
+Adopt `docs/atlas/forms/casemate-guard.md` guarded by block-mode gate `guard.G1` (`cargo test -p casemate-guard --quiet`). Sabotage fixture lives in `docs/atlas/sabotage.test.mjs` (`guard.G1` sabotage case).
+
+## Alternatives considered
+- Auditing redactor/egress changes manually only: easy to miss a chunk-boundary or IPv4-mapped IPv6 regression.
+
+## Consequences
+Changes to `crates/casemate-guard/**` surface the Form and execute `guard.G1` in block mode.

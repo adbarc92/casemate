@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/bulkhead-core",
-    "crates/bulkhead-crypto",
-    "crates/bulkhead-store",
-    "crates/bulkhead-guard",
-    "crates/bulkhead-adapters",
-    "crates/bulkhead-server",
-    "crates/bulkhead-lease",
-    "crates/bulkhead-packs",
-    "crates/bulkhead-mcp",
-    "crates/bulkhead-cli",
+    "crates/casemate-core",
+    "crates/casemate-crypto",
+    "crates/casemate-store",
+    "crates/casemate-guard",
+    "crates/casemate-adapters",
+    "crates/casemate-server",
+    "crates/casemate-lease",
+    "crates/casemate-packs",
+    "crates/casemate-mcp",
+    "crates/casemate-cli",
 ]
 
 [workspace.package]

@@ -1,5 +1,5 @@
-# Bulkhead Audited Capability Pack — Stripe Webhook Endpoints & Event Telemetry
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Audited Capability Pack — Stripe Webhook Endpoints & Event Telemetry
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Positive projection intentionally omits Stripe's one-time webhook signing `secret` (`whsec_*`)
 # on create responses so signing material never leaks into agent transcripts.
 

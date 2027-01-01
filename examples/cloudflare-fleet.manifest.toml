@@ -1,8 +1,8 @@
 # Declarative Multi-App Cloudflare Workers + Pages Secret Sync Manifest
 # ZERO raw secret values live here — only vault secret names & public origin URLs.
-# Plan:    bulkhead sync --manifest examples/cloudflare-fleet.manifest.toml --dry-run
-# Approve: bulkhead approve --manifest examples/cloudflare-fleet.manifest.toml --key owner.ed25519 --out seal.json
-# Execute: bulkhead sync --manifest examples/cloudflare-fleet.manifest.toml --approval seal.json
+# Plan:    casemate sync --manifest examples/cloudflare-fleet.manifest.toml --dry-run
+# Approve: casemate approve --manifest examples/cloudflare-fleet.manifest.toml --key owner.ed25519 --out seal.json
+# Execute: casemate sync --manifest examples/cloudflare-fleet.manifest.toml --approval seal.json
 
 version = 1
 tenant = "acme"

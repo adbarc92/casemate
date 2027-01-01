@@ -1,5 +1,5 @@
-# Bulkhead Audited Capability Pack — Cloudflare Workers, Pages & KV Safe Cutover
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Audited Capability Pack — Cloudflare Workers, Pages & KV Safe Cutover
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Separates unattended read/KV operations from step-up worker secret rotation, while
 # denying destructive script/project deletion and API token minting by default.
 

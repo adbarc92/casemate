@@ -233,14 +233,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-adapters"
+name = "bumpalo"
+version = "3.20.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "casemate-adapters"
 version = "2.5.0"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
- "bulkhead-core",
- "bulkhead-guard",
+ "casemate-core",
+ "casemate-guard",
  "http",
  "reqwest",
  "serde",
@@ -250,20 +262,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-cli"
+name = "casemate-cli"
 version = "2.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "bulkhead-adapters",
- "bulkhead-core",
- "bulkhead-crypto",
- "bulkhead-guard",
- "bulkhead-lease",
- "bulkhead-mcp",
- "bulkhead-packs",
- "bulkhead-server",
- "bulkhead-store",
+ "casemate-adapters",
+ "casemate-core",
+ "casemate-crypto",
+ "casemate-guard",
+ "casemate-lease",
+ "casemate-mcp",
+ "casemate-packs",
+ "casemate-server",
+ "casemate-store",
  "chrono",
  "clap",
  "ed25519-dalek",
@@ -283,7 +295,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-core"
+name = "casemate-core"
 version = "2.5.0"
 dependencies = [
  "chrono",
@@ -296,12 +308,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-crypto"
+name = "casemate-crypto"
 version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
- "bulkhead-core",
+ "casemate-core",
  "chrono",
  "ed25519-dalek",
  "hex",
@@ -316,12 +328,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-guard"
+name = "casemate-guard"
 version = "2.5.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
- "bulkhead-core",
+ "casemate-core",
  "chrono",
  "hex",
  "regex",
@@ -332,12 +344,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-lease"
+name = "casemate-lease"
 version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
- "bulkhead-core",
+ "casemate-core",
  "chrono",
  "ed25519-dalek",
  "hex",
@@ -350,14 +362,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-mcp"
+name = "casemate-mcp"
 version = "2.5.0"
 dependencies = [
  "base64 0.22.1",
- "bulkhead-core",
- "bulkhead-guard",
- "bulkhead-lease",
- "bulkhead-packs",
+ "casemate-core",
+ "casemate-guard",
+ "casemate-lease",
+ "casemate-packs",
  "chrono",
  "ed25519-dalek",
  "hex",
@@ -374,12 +386,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-packs"
+name = "casemate-packs"
 version = "2.5.0"
 dependencies = [
  "aho-corasick",
- "bulkhead-core",
- "bulkhead-guard",
+ "casemate-core",
+ "casemate-guard",
  "hex",
  "regex",
  "serde",
@@ -391,16 +403,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-server"
+name = "casemate-server"
 version = "2.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "bulkhead-adapters",
- "bulkhead-core",
- "bulkhead-crypto",
- "bulkhead-guard",
- "bulkhead-store",
+ "casemate-adapters",
+ "casemate-core",
+ "casemate-crypto",
+ "casemate-guard",
+ "casemate-store",
  "chrono",
  "ed25519-dalek",
  "hex",
@@ -418,10 +430,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "bulkhead-store"
+name = "casemate-store"
 version = "2.5.0"
 dependencies = [
- "bulkhead-core",
+ "casemate-core",
  "chrono",
  "hex",
  "rusqlite",
@@ -430,18 +442,6 @@ dependencies = [
  "sha2",
  "tempfile",
 ]
-
-[[package]]
-name = "bumpalo"
-version = "3.20.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
-
-[[package]]
-name = "bytes"
-version = "1.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"

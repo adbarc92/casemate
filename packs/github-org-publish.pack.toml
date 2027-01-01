@@ -1,5 +1,5 @@
-# Bulkhead Audited Capability Pack — Scoped GitHub Organization Repo & Release Publishing
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Audited Capability Pack — Scoped GitHub Organization Repo & Release Publishing
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Scoped strictly to creating repos within a lease-bound organization, committing file contents,
 # publishing releases, and dispatching pinned GitHub Actions workflows. Repository deletion,
 # membership administration, and Actions secret writes remain denied by default.

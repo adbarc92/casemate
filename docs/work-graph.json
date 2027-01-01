@@ -1,12 +1,12 @@
 {
-  "repo": "bulkhead",
+  "repo": "casemate",
   "roadmap": "docs/PHILOSOPHY-AND-DECISIONS.md",
   "built_from": "4ec341f",
   "updated": "2027-01-01",
   "constraints": [
     {
       "id": "K1",
-      "rule": "Never run live OS service installation (`sc.exe create`, `icacls.exe`, `systemctl enable`, `launchctl bootstrap`) or live `bulkhead init` against host credentials autonomously (Tier 2 owner-only).",
+      "rule": "Never run live OS service installation (`sc.exe create`, `icacls.exe`, `systemctl enable`, `launchctl bootstrap`) or live `casemate init` against host credentials autonomously (Tier 2 owner-only).",
       "learned_from": "docs/SECURITY.md"
     },
     {
@@ -29,17 +29,17 @@
   "nodes": [
     {
       "id": "B-v2-1-hardening",
-      "title": "Bulkhead v2.1: hardened offline Windows service scaffold, 10x perf-audit on guard/packs, Atlas v2 shadow Forms + sabotage fixtures, SECURITY.md",
+      "title": "Casemate v2.1: hardened offline Windows service scaffold, 10x perf-audit on guard/packs, Atlas v2 shadow Forms + sabotage fixtures, SECURITY.md",
       "kind": "task",
       "status": "done",
       "exec_class": "autonomous",
       "source": "docs/ARCHITECTURE-V2.md",
       "deps": [],
       "writes": [
-        "crates/bulkhead-guard/",
-        "crates/bulkhead-packs/",
-        "crates/bulkhead-mcp/",
-        "crates/bulkhead-cli/",
+        "crates/casemate-guard/",
+        "crates/casemate-packs/",
+        "crates/casemate-mcp/",
+        "crates/casemate-cli/",
         "docs/SECURITY.md",
         "docs/work-graph.json",
         "docs/atlas/",
@@ -52,7 +52,7 @@
     },
     {
       "id": "B-v2-2-wire-and-receipts",
-      "title": "Bulkhead v2.2: declarative FormUrlEncoded/RawText, query_params, header_params, resource_template, param_prefixes, allowed_body_fields, pinned_body, full receipt replies, OS-locked ReceiptJournal::resume",
+      "title": "Casemate v2.2: declarative FormUrlEncoded/RawText, query_params, header_params, resource_template, param_prefixes, allowed_body_fields, pinned_body, full receipt replies, OS-locked ReceiptJournal::resume",
       "kind": "task",
       "status": "done",
       "exec_class": "autonomous",
@@ -65,10 +65,10 @@
         }
       ],
       "writes": [
-        "crates/bulkhead-packs/",
-        "crates/bulkhead-mcp/",
-        "crates/bulkhead-lease/",
-        "crates/bulkhead-cli/",
+        "crates/casemate-packs/",
+        "crates/casemate-mcp/",
+        "crates/casemate-lease/",
+        "crates/casemate-cli/",
         "packs/"
       ],
       "done_when": "cargo test --workspace passes with 0 warnings and live loopback E2E tests verify Ed25519 receipt chains and checkpoints.",
@@ -78,7 +78,7 @@
     },
     {
       "id": "B-v2-3-vault-backed-mcp",
-      "title": "Wire bulkhead mcp serve into write-only SQLite vault + allowed_targets origin pin + signed kill-switch + key ergonomics + Atlas block mode",
+      "title": "Wire casemate mcp serve into write-only SQLite vault + allowed_targets origin pin + signed kill-switch + key ergonomics + Atlas block mode",
       "kind": "task",
       "status": "done",
       "exec_class": "autonomous",
@@ -91,13 +91,13 @@
         }
       ],
       "writes": [
-        "crates/bulkhead-cli/",
-        "crates/bulkhead-mcp/",
-        "crates/bulkhead-packs/",
+        "crates/casemate-cli/",
+        "crates/casemate-mcp/",
+        "crates/casemate-packs/",
         "packs/",
         "docs/atlas/"
       ],
-      "done_when": "bulkhead mcp serve loads vault secrets with origin pins and live kill switch, key/doctor subcommands ship, and Atlas E2 block gates pass 4/4 sabotage tests.",
+      "done_when": "casemate mcp serve loads vault secrets with origin pins and live kill switch, key/doctor subcommands ship, and Atlas E2 block gates pass 4/4 sabotage tests.",
       "verify": "cargo test --workspace && node --test docs/atlas/sabotage.test.mjs",
       "undo": "cheap",
       "size": "M"
@@ -117,11 +117,11 @@
         }
       ],
       "writes": [
-        "crates/bulkhead-store/",
-        "crates/bulkhead-lease/",
-        "crates/bulkhead-packs/",
-        "crates/bulkhead-mcp/",
-        "crates/bulkhead-cli/",
+        "crates/casemate-store/",
+        "crates/casemate-lease/",
+        "crates/casemate-packs/",
+        "crates/casemate-mcp/",
+        "crates/casemate-cli/",
         "packs/"
       ],
       "done_when": "O(1) durable quota/spend ledger and nested body predicates verified end-to-end across process restarts.",
@@ -173,7 +173,7 @@
       ],
       "writes": ["outside:public-git-remote", "outside:os-service"],
       "done_when": "Repository published under owner-selected name and optional OS service installed.",
-      "verify": "bulkhead service status && bulkhead doctor",
+      "verify": "casemate service status && casemate doctor",
       "undo": "wide",
       "size": "S"
     }

@@ -1,4 +1,4 @@
-// Atlas v2 sabotage fixtures for bulkhead: proves every gate in docs/atlas/gates.json fails non-zero
+// Atlas v2 sabotage fixtures for casemate: proves every gate in docs/atlas/gates.json fails non-zero
 // on a deliberate violation of its guarded invariant. Runs against an isolated temp copy sharing target/.
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
@@ -12,7 +12,7 @@ const GATES = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/atlas/gates.json'
 const TARGET_DIR = process.env.CARGO_TARGET_DIR
   ? path.join(process.env.CARGO_TARGET_DIR, 'atlas-sabotage')
   : path.join(ROOT, 'target', 'atlas-sabotage');
-const WORK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bulkhead-atlas-sabotage-'));
+const WORK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'casemate-atlas-sabotage-'));
 
 function syncWorkspace(dest) {
   for (const name of ['Cargo.toml', 'Cargo.lock', 'crates', 'packs']) {
@@ -64,8 +64,8 @@ try {
   syncWorkspace(WORK_DIR);
 
   // 1. lease.G1: sabotage receipt chain verification to always return Ok(())
-  runGateExpectFail('lease.G1', 'bulkhead-lease', 'crates/bulkhead-lease/src/receipt.rs', (tmp) => {
-    const f = path.join(tmp, 'crates/bulkhead-lease/src/receipt.rs');
+  runGateExpectFail('lease.G1', 'casemate-lease', 'crates/casemate-lease/src/receipt.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/casemate-lease/src/receipt.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
       'pub fn verify_receipt_chain(',
@@ -76,8 +76,8 @@ try {
   });
 
   // 2. packs.G1: sabotage capability-URL detector is_sensitive() to return false
-  runGateExpectFail('packs.G1', 'bulkhead-packs', 'crates/bulkhead-packs/src/projector.rs', (tmp) => {
-    const f = path.join(tmp, 'crates/bulkhead-packs/src/projector.rs');
+  runGateExpectFail('packs.G1', 'casemate-packs', 'crates/casemate-packs/src/projector.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/casemate-packs/src/projector.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
       /pub\(crate\) fn is_sensitive\(text: &str\) -> bool \{\r?\n\s*sensitive_automaton\(\)\.is_match\(text\.as_bytes\(\)\)\r?\n\}/,
@@ -88,8 +88,8 @@ try {
   });
 
   // 3. guard.G1: sabotage SSRF IP blocker is_ip_blocked() to return false (while still compiling cleanly)
-  runGateExpectFail('guard.G1', 'bulkhead-guard', 'crates/bulkhead-guard/src/egress.rs', (tmp) => {
-    const f = path.join(tmp, 'crates/bulkhead-guard/src/egress.rs');
+  runGateExpectFail('guard.G1', 'casemate-guard', 'crates/casemate-guard/src/egress.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/casemate-guard/src/egress.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
       'pub fn is_ip_blocked(ip: IpAddr) -> bool {',
@@ -100,8 +100,8 @@ try {
   });
 
   // 4. mcp.G1: sabotage McpServer kill-switch enforcement so check_operation is skipped
-  runGateExpectFail('mcp.G1', 'bulkhead-mcp', 'crates/bulkhead-mcp/src/server.rs', (tmp) => {
-    const f = path.join(tmp, 'crates/bulkhead-mcp/src/server.rs');
+  runGateExpectFail('mcp.G1', 'casemate-mcp', 'crates/casemate-mcp/src/server.rs', (tmp) => {
+    const f = path.join(tmp, 'crates/casemate-mcp/src/server.rs');
     const src = fs.readFileSync(f, 'utf8');
     const next = src.replace(
       'gate.check_operation(op, now)?;',
@@ -116,4 +116,4 @@ try {
   } catch { /* best-effort cleanup on Windows transient handles */ }
 }
 
-console.log('ALL bulkhead Atlas v2 sabotage fixtures passed (4/4 gates caught violations).');
+console.log('ALL casemate Atlas v2 sabotage fixtures passed (4/4 gates caught violations).');

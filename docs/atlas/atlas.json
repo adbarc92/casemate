@@ -3,94 +3,94 @@
   "kitVersion": "2.0.0",
   "modules": [
     {
-      "name": "bulkhead-adapters",
+      "name": "casemate-adapters",
       "globs": [
-        "crates/bulkhead-adapters/**"
+        "crates/casemate-adapters/**"
       ],
       "packages": [
-        "bulkhead-adapters"
+        "casemate-adapters"
       ]
     },
     {
-      "name": "bulkhead-cli",
+      "name": "casemate-cli",
       "globs": [
-        "crates/bulkhead-cli/**"
+        "crates/casemate-cli/**"
       ],
       "packages": [
-        "bulkhead-cli"
+        "casemate-cli"
       ]
     },
     {
-      "name": "bulkhead-core",
+      "name": "casemate-core",
       "globs": [
-        "crates/bulkhead-core/**"
+        "crates/casemate-core/**"
       ],
       "packages": [
-        "bulkhead-core"
+        "casemate-core"
       ]
     },
     {
-      "name": "bulkhead-crypto",
+      "name": "casemate-crypto",
       "globs": [
-        "crates/bulkhead-crypto/**"
+        "crates/casemate-crypto/**"
       ],
       "packages": [
-        "bulkhead-crypto"
+        "casemate-crypto"
       ]
     },
     {
-      "name": "bulkhead-guard",
+      "name": "casemate-guard",
       "globs": [
-        "crates/bulkhead-guard/**"
+        "crates/casemate-guard/**"
       ],
       "packages": [
-        "bulkhead-guard"
+        "casemate-guard"
       ]
     },
     {
-      "name": "bulkhead-lease",
+      "name": "casemate-lease",
       "globs": [
-        "crates/bulkhead-lease/**"
+        "crates/casemate-lease/**"
       ],
       "packages": [
-        "bulkhead-lease"
+        "casemate-lease"
       ]
     },
     {
-      "name": "bulkhead-mcp",
+      "name": "casemate-mcp",
       "globs": [
-        "crates/bulkhead-mcp/**"
+        "crates/casemate-mcp/**"
       ],
       "packages": [
-        "bulkhead-mcp"
+        "casemate-mcp"
       ]
     },
     {
-      "name": "bulkhead-packs",
+      "name": "casemate-packs",
       "globs": [
-        "crates/bulkhead-packs/**",
+        "crates/casemate-packs/**",
         "packs/**"
       ],
       "packages": [
-        "bulkhead-packs"
+        "casemate-packs"
       ]
     },
     {
-      "name": "bulkhead-server",
+      "name": "casemate-server",
       "globs": [
-        "crates/bulkhead-server/**"
+        "crates/casemate-server/**"
       ],
       "packages": [
-        "bulkhead-server"
+        "casemate-server"
       ]
     },
     {
-      "name": "bulkhead-store",
+      "name": "casemate-store",
       "globs": [
-        "crates/bulkhead-store/**"
+        "crates/casemate-store/**"
       ],
       "packages": [
-        "bulkhead-store"
+        "casemate-store"
       ]
     }
   ],

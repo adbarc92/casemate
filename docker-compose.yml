@@ -1,9 +1,9 @@
 services:
-  bulkhead:
+  casemate:
     build:
       context: .
       dockerfile: Dockerfile
-    image: bulkhead:local
+    image: casemate:local
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -15,20 +15,20 @@ services:
     ports:
       - "127.0.0.1:8787:8787"
     volumes:
-      - bulkhead_data:/var/lib/bulkhead
+      - casemate_data:/var/lib/casemate
     environment:
-      BULKHEAD_DB_PATH: /var/lib/bulkhead/bulkhead.db
-      BULKHEAD_BIND: 0.0.0.0:8787
-      # Generate with `bulkhead init` — NEVER commit real keys!
-      BULKHEAD_MASTER_KEY_B64: ${BULKHEAD_MASTER_KEY_B64:?set BULKHEAD_MASTER_KEY_B64}
-      BULKHEAD_TOKEN_PEPPER_B64: ${BULKHEAD_TOKEN_PEPPER_B64:?set BULKHEAD_TOKEN_PEPPER_B64}
-      BULKHEAD_APPROVER_PUBKEY_B64: ${BULKHEAD_APPROVER_PUBKEY_B64:?set BULKHEAD_APPROVER_PUBKEY_B64}
-      BULKHEAD_KILLSWITCH_PUBKEY_B64: ${BULKHEAD_KILLSWITCH_PUBKEY_B64:?set BULKHEAD_KILLSWITCH_PUBKEY_B64}
+      CASEMATE_DB_PATH: /var/lib/casemate/casemate.db
+      CASEMATE_BIND: 0.0.0.0:8787
+      # Generate with `casemate init` — NEVER commit real keys!
+      CASEMATE_MASTER_KEY_B64: ${CASEMATE_MASTER_KEY_B64:?set CASEMATE_MASTER_KEY_B64}
+      CASEMATE_TOKEN_PEPPER_B64: ${CASEMATE_TOKEN_PEPPER_B64:?set CASEMATE_TOKEN_PEPPER_B64}
+      CASEMATE_APPROVER_PUBKEY_B64: ${CASEMATE_APPROVER_PUBKEY_B64:?set CASEMATE_APPROVER_PUBKEY_B64}
+      CASEMATE_KILLSWITCH_PUBKEY_B64: ${CASEMATE_KILLSWITCH_PUBKEY_B64:?set CASEMATE_KILLSWITCH_PUBKEY_B64}
     healthcheck:
-      test: ["CMD-SHELL", "bulkhead health --url http://127.0.0.1:8787 || exit 1"]
+      test: ["CMD-SHELL", "casemate health --url http://127.0.0.1:8787 || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
 
 volumes:
-  bulkhead_data:
+  casemate_data:

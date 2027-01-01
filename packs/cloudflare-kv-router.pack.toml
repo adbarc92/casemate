@@ -1,5 +1,5 @@
-# Bulkhead Capability Pack — Multi-Tenant Cloudflare KV Router
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Capability Pack — Multi-Tenant Cloudflare KV Router
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Scoped strictly to prefix-pinned KV writes (`app:*` keys within the lease-bound
 # `cf-kv:{account_id}/{namespace_id}` resource).
 

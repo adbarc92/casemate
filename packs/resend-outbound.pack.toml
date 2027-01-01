@@ -1,5 +1,5 @@
-# Bulkhead Audited Capability Pack — Policy-Bounded Outbound Email Relay (Resend)
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Audited Capability Pack — Policy-Bounded Outbound Email Relay (Resend)
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Enforces strict bare-address brand-domain pinning on `from` and `reply_to`, scalar
 # single-recipient `to` (no `cc`, `bcc`, or array fan-out), and read-only delivery/bounce
 # telemetry. Replace `mail.example.com` with your verified sending domain before live use,

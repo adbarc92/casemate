@@ -1,4 +1,4 @@
-# Bulkhead
+# Casemate
 
 **Local-First Agent Credential Custody & Delegated Authority Broker in Rust** (Apache-2.0, zero paywalls, zero system MITM Root CA, `#![forbid(unsafe_code)]`).
 
@@ -6,7 +6,7 @@
 
 ---
 
-## Why Bulkhead Exists
+## Why Casemate Exists
 
 AI coding and operations agents routinely receive plaintext `.env` files or raw `env` blocks in `.cursor/mcp.json` and `claude_desktop_config.json`. Static credentials leak into session transcripts, prompt injections, and overscoped tokens that can delete production.
 
@@ -15,7 +15,7 @@ Most alternatives force a bad trade-off:
 - **Hosted OAuth/tool gateways** move your credentials onto a third-party cloud and cannot verify authority offline.
 - **Simple `.env` injectors** still hand plaintext secrets to child processes with no per-call policy, spend cap, or cryptographic receipt.
 
-Bulkhead keeps every root credential inside a local write-only broker (zero MITM CA, zero cloud control plane required) and exposes strictly typed **Capability Packs** over MCP JSON-RPC 2.0 `stdio` or direct HTTPS sync.
+Casemate keeps every root credential inside a local write-only broker (zero MITM CA, zero cloud control plane required) and exposes strictly typed **Capability Packs** over MCP JSON-RPC 2.0 `stdio` or direct HTTPS sync.
 
 ---
 
@@ -23,15 +23,15 @@ Bulkhead keeps every root credential inside a local write-only broker (zero MITM
 
 | Contract | Root Key Leaves Broker? | Per-Action Policy, Quotas & Receipts? | Use Case |
 |---|---|---|---|
-| **Brokered** *(default)* | **No** | Yes (operation, resource, body predicates, rolling quotas, spend caps, kill switch, step-up) | HTTP APIs, Stripe, Cloudflare, GitHub, Resend, OAuth2 APIs via `bulkhead mcp serve` |
+| **Brokered** *(default)* | **No** | Yes (operation, resource, body predicates, rolling quotas, spend caps, kill switch, step-up) | HTTP APIs, Stripe, Cloudflare, GitHub, Resend, OAuth2 APIs via `casemate mcp serve` |
 | **Derived-Disclosed** | **No** *(short-lived derivative minted)* | Provider-enforced + immediate cutoff | AWS `credential_process`, GitHub App installation tokens |
-| **Root-Disclosed** *(opt-in legacy)* | **Yes** *(trusted-tool TCB)* | Launch-time only; multi-encoding redaction is **accident-proof zero-transcript defense-in-depth**, not adversarial confidentiality | Legacy CLIs via pinned `bulkhead run --root-disclosed-opt-in` |
+| **Root-Disclosed** *(opt-in legacy)* | **Yes** *(trusted-tool TCB)* | Launch-time only; multi-encoding redaction is **accident-proof zero-transcript defense-in-depth**, not adversarial confidentiality | Legacy CLIs via pinned `casemate run --root-disclosed-opt-in` |
 
 ---
 
 ## Architectural Comparison
 
-| Capability | Bulkhead (v2.5) | Local MITM Proxy | Hosted OAuth Gateway | Plain `.env` Injector |
+| Capability | Casemate (v2.5) | Local MITM Proxy | Hosted OAuth Gateway | Plain `.env` Injector |
 |---|---|---|---|---|
 | Zero system MITM Root CA | **Yes** | No | Yes | Yes |
 | 100% local-first / offline verifiable | **Yes (Apache-2.0)** | Partial | No | Yes |
@@ -49,34 +49,34 @@ Bulkhead keeps every root credential inside a local write-only broker (zero MITM
 ### 1. Initialize the Vault, Store a Secret Once, and Generate a Daemon Key
 ```pwsh
 # Initialize AES-256-GCM vault keys + owner Ed25519 approver/killswitch keys (owner-only ACLs)
-bulkhead init --out-dir ./keys
+casemate init --out-dir ./keys
 
 # Pipe an upstream credential once via stdin, pinned to its exact HTTPS host
-$env:MY_KEY | bulkhead secret set GITHUB_TOKEN --tenant acme --vault prod --targets http:api.github.com --stdin
+$env:MY_KEY | casemate secret set GITHUB_TOKEN --tenant acme --vault prod --targets http:api.github.com --stdin
 
 # Generate a dedicated daemon receipt-signing keypair (private ACL enforced)
-bulkhead key generate --out ./keys/daemon.ed25519 --pub-out ./keys/daemon.pub
+casemate key generate --out ./keys/daemon.ed25519 --pub-out ./keys/daemon.pub
 ```
 
 ### 2. Audit & Migrate an Existing Workspace
 ```pwsh
 # Scan .env, .env.local, .cursor/mcp.json, claude_desktop_config.json (never prints raw values)
-bulkhead adopt --dir .
+casemate adopt --dir .
 
-# Back up .cursor/mcp.json and write the secret-free Bulkhead MCP config
-bulkhead adopt --dir . --apply
+# Back up .cursor/mcp.json and write the secret-free Casemate MCP config
+casemate adopt --dir . --apply
 ```
 
 ### 3. Issue & Offline-Attenuate an Action Lease (With Quotas & Spend Caps)
 ```pwsh
 # Render broker-owned canonical approval digest (zero untrusted agent prose)
-bulkhead lease digest --spec ./lease-spec.json
+casemate lease digest --spec ./lease-spec.json
 
 # Owner signs root Action Lease
-bulkhead lease issue --spec ./lease-spec.json --owner-key ./keys/approver.ed25519 --holder-pubkey-b64 <AGENT_A_PUB> --out ./root.lease.json
+casemate lease issue --spec ./lease-spec.json --owner-key ./keys/approver.ed25519 --holder-pubkey-b64 <AGENT_A_PUB> --out ./root.lease.json
 
 # Agent A offline-attenuates a strictly narrower lease for Subagent B (narrower ops, resources, window & spend cap)
-bulkhead lease attenuate --lease ./root.lease.json --holder-key ./agent_a.key --next-holder-pubkey-b64 <AGENT_B_PUB> `
+casemate lease attenuate --lease ./root.lease.json --holder-key ./agent_a.key --next-holder-pubkey-b64 <AGENT_B_PUB> `
   --actor-id subagent-reviewer --op github.pr.read --resource acme/app `
   --max-calls-cap 10 --max-calls-per-window-limit 3 --max-calls-per-window-secs 60 --out ./child.lease.json
 ```
@@ -84,7 +84,7 @@ bulkhead lease attenuate --lease ./root.lease.json --holder-key ./agent_a.key --
 ### 4. Serve Vault-Backed MCP Over `stdio` (With Optional OAuth2 Refresh & Live Step-Up)
 ```pwsh
 # Zero raw credentials in agent env; vault enforces origin pinning, kill switch, and durable quotas
-bulkhead mcp serve --db ./bulkhead.db --keys-dir ./keys `
+casemate mcp serve --db ./casemate.db --keys-dir ./keys `
   --pack github --lease ./child.lease.json --owner-pubkey-file ./keys/approver.pub `
   --daemon-key ./keys/daemon.ed25519 --secret GITHUB_TOKEN --tenant acme --vault prod `
   --approval-dir ./approvals --approval-timeout-secs 60 `
@@ -94,19 +94,19 @@ bulkhead mcp serve --db ./bulkhead.db --keys-dir ./keys `
 # and pass --oauth2-refresh for automatic refresh, RFC 8707 audience binding, and rotated refresh-token persistence.
 
 # Approve a live step-up digest (returned by MCP tools/preflight or JSON-RPC -32001)
-bulkhead lease approve-stepup --digest <64_HEX_SHA256> --owner-key ./keys/approver.ed25519 --approval-dir ./approvals
+casemate lease approve-stepup --digest <64_HEX_SHA256> --owner-key ./keys/approver.ed25519 --approval-dir ./approvals
 
 # Verify vault health, ACLs, audit chain, kill switch, packs, leases, and receipt checkpoints in one command
-bulkhead doctor --db ./bulkhead.db --keys-dir ./keys --pack github --secret GITHUB_TOKEN --tenant acme --vault prod `
+casemate doctor --db ./casemate.db --keys-dir ./keys --pack github --secret GITHUB_TOKEN --tenant acme --vault prod `
   --lease ./child.lease.json --receipts ./receipts.jsonl --checkpoint ./checkpoint.json --daemon-pubkey-b64 <DAEMON_PUB>
 ```
 
 ### 5. Cross-Platform OS Service Isolation Scaffolds
 ```pwsh
-bulkhead service status
-bulkhead service install-script > install-bulkhead-service.ps1    # Windows (NT SERVICE\bulkhead)
-bulkhead service systemd-script > install-bulkhead-systemd.sh     # Linux (hardened systemd unit)
-bulkhead service launchd-script > install-bulkhead-launchd.sh     # macOS (LaunchDaemon plist)
+casemate service status
+casemate service install-script > install-casemate-service.ps1    # Windows (NT SERVICE\casemate)
+casemate service systemd-script > install-casemate-systemd.sh     # Linux (hardened systemd unit)
+casemate service launchd-script > install-casemate-launchd.sh     # macOS (LaunchDaemon plist)
 ```
 
 ---
@@ -122,19 +122,19 @@ Every pack in [`packs/`](packs/) is schema-validated in `cargo test` (`deny_unkn
 - `packs/ads-campaign-capped.pack.toml` — Cumulative spend-capped campaign creation (`spend_field`, `IntRange`, required `end_time`, pinned `USD`).
 - `packs/edge-metrics.pack.toml` — Read-only edge visitor telemetry.
 
-Compile any OpenAPI 3.x document into a fail-closed pack with `bulkhead pack compile --id <id> --openapi ./spec.json --out ./pack.toml`.
+Compile any OpenAPI 3.x document into a fail-closed pack with `casemate pack compile --id <id> --openapi ./spec.json --out ./pack.toml`.
 
 ---
 
 ## Architecture (10-Crate Rust Workspace)
-- `bulkhead-core` — `Zeroizing` secret wrappers (no `Serialize`), RFC 8785 canonical JSON, duplicate-key-rejecting parser, strict host/path types.
-- `bulkhead-crypto` — `#![forbid(unsafe_code)]`, owner-bound AES-256-GCM AEAD, HKDF subkeys, Ed25519 approval seals & anti-rollback kill switch.
-- `bulkhead-store` — SQLite WAL vault, destination-hijack pinning, atomic single-use `jti` replay protection, `O(1)` durable quota & cumulative spend ledger, SHA-256 hash-chained audit log.
-- `bulkhead-guard` — Single-pass DFA Aho-Corasick streaming multi-encoding redactor, DNS-pinned fail-closed SSRF egress guard.
-- `bulkhead-lease` — Offline-attenuatable Ed25519 Action Leases, single-use Ed25519 `SignedStepUpApproval`, thread-safe `ConcurrentLeaseEvaluator`, Ed25519 Receipt Chain + `ReceiptCheckpoint`.
-- `bulkhead-packs` — Strict declarative packs (`Json`, `FormUrlEncoded`, `RawText`, `Multipart`), nested `body_predicates`, positive scalar JSON projection, capability-URL blocking, OpenAPI 3.x compiler.
-- `bulkhead-mcp` — Bounded MCP JSON-RPC 2.0 `stdio` server (1 MiB cap, `tools/list`, `tools/preflight`, `tools/call`), `HttpPackExecutor`, vault-backed `OAuth2CredentialManager`, AWS `credential_process`, pinned `RootDisclosed` runner, `adopt` scanner.
-- `bulkhead-adapters`, `bulkhead-server`, `bulkhead-cli` — Direct HTTPS sync adapters (Cloudflare, Fly), Axum HTTP broker, single cross-platform CLI binary.
+- `casemate-core` — `Zeroizing` secret wrappers (no `Serialize`), RFC 8785 canonical JSON, duplicate-key-rejecting parser, strict host/path types.
+- `casemate-crypto` — `#![forbid(unsafe_code)]`, owner-bound AES-256-GCM AEAD, HKDF subkeys, Ed25519 approval seals & anti-rollback kill switch.
+- `casemate-store` — SQLite WAL vault, destination-hijack pinning, atomic single-use `jti` replay protection, `O(1)` durable quota & cumulative spend ledger, SHA-256 hash-chained audit log.
+- `casemate-guard` — Single-pass DFA Aho-Corasick streaming multi-encoding redactor, DNS-pinned fail-closed SSRF egress guard.
+- `casemate-lease` — Offline-attenuatable Ed25519 Action Leases, single-use Ed25519 `SignedStepUpApproval`, thread-safe `ConcurrentLeaseEvaluator`, Ed25519 Receipt Chain + `ReceiptCheckpoint`.
+- `casemate-packs` — Strict declarative packs (`Json`, `FormUrlEncoded`, `RawText`, `Multipart`), nested `body_predicates`, positive scalar JSON projection, capability-URL blocking, OpenAPI 3.x compiler.
+- `casemate-mcp` — Bounded MCP JSON-RPC 2.0 `stdio` server (1 MiB cap, `tools/list`, `tools/preflight`, `tools/call`), `HttpPackExecutor`, vault-backed `OAuth2CredentialManager`, AWS `credential_process`, pinned `RootDisclosed` runner, `adopt` scanner.
+- `casemate-adapters`, `casemate-server`, `casemate-cli` — Direct HTTPS sync adapters (Cloudflare, Fly), Axum HTTP broker, single cross-platform CLI binary.
 
 See [docs/ARCHITECTURE-V2.md](docs/ARCHITECTURE-V2.md), [docs/ADR-0001-v2-action-leases.md](docs/ADR-0001-v2-action-leases.md), and [docs/SECURITY.md](docs/SECURITY.md).
 

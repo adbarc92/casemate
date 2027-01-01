@@ -1,8 +1,8 @@
-# Bulkhead Audited Capability Pack — Cumulative Spend-Capped Ad Campaign API (Reference Template)
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Audited Capability Pack — Cumulative Spend-Capped Ad Campaign API (Reference Template)
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Demonstrates declarative per-request numeric bounds (`IntRange`), required `end_time`,
 # pinned currency (`USD`), and broker-enforced cumulative spend accounting (`spend_field` +
-# `spend_scale_div`) backed by Bulkhead's durable SQLite lease quota ledger.
+# `spend_scale_div`) backed by Casemate's durable SQLite lease quota ledger.
 # Replace `origin` and paths to match your target advertising API before live use.
 
 id = "ads-campaign-capped"

@@ -1,5 +1,5 @@
-# Bulkhead Capability Pack — Edge Visitor Metrics (Read-Only)
-# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Casemate Capability Pack — Edge Visitor Metrics (Read-Only)
+# Matches casemate-packs::CapabilityPack (serde deny_unknown_fields).
 # Strictly isolated from write credentials: authenticates only with a read-only
 # `METRICS_READ_TOKEN` against `/api/metrics/{project_id}`.
 # Replace `origin` with your deployed edge metrics origin before live use.

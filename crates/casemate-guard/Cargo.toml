@@ -1,0 +1,17 @@
+[package]
+name = "casemate-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+casemate-core = { path = "../casemate-core" }
+aho-corasick.workspace = true
+base64.workspace = true
+chrono.workspace = true
+hex.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+url.workspace = true
+zeroize.workspace = true

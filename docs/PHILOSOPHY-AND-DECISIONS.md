@@ -1,4 +1,4 @@
-# Bulkhead — Design Philosophy & Architectural Principles
+# Casemate — Design Philosophy & Architectural Principles
 
 > **Mission:** Local-first, Apache-2.0 agent credential custody and delegated authority broker. Root credentials are sealed once by the owner and never enter agent prompts, MCP configs, environment variables, logs, or session transcripts.
 
@@ -14,7 +14,7 @@
 3. **Zero system MITM Root CA:** Never weaken host TLS trust stores or break certificate pinning with a transparent interception proxy. Route agent actions through explicit MCP `stdio` tools and owner-pinned HTTPS origins.
 4. **Independently verifiable authority and audit:**
    - **Offline-attenuatable Ed25519 Action Leases:** An orchestrator can monotonically narrow an owner's lease for a subagent offline without talking to a central control plane.
-   - **Cryptographic ActionReceipts & Checkpoints:** Every tool call produces an Ed25519-signed, hash-chained receipt verifiable offline with `bulkhead receipt verify`.
+   - **Cryptographic ActionReceipts & Checkpoints:** Every tool call produces an Ed25519-signed, hash-chained receipt verifiable offline with `casemate receipt verify`.
    - **Single-use signed step-up approvals:** High-risk mutations require an Ed25519 owner approval bound to the canonical `ApprovalDigest` SHA-256 and protected by durable SQLite `jti` replay tracking.
 5. **Fail closed at every boundary:** Unknown pack fields, unpinned API or OAuth2 token origins, resource-template mismatches, forbidden headers, unallowlisted body fields, capability URLs, truncated/tampered receipts, concurrent journal writers, stale kill-switch heartbeats, and exhausted quotas all deny cleanly.
 
