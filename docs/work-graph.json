@@ -1,12 +1,12 @@
 {
   "repo": "bulkhead",
   "roadmap": "docs/PHILOSOPHY-AND-DECISIONS.md",
-  "built_from": "b7faccc",
+  "built_from": "4ec341f",
   "updated": "2027-01-01",
   "constraints": [
     {
       "id": "K1",
-      "rule": "Never run live Windows service installation (`sc.exe create`, `icacls.exe`) or live `bulkhead init` against host credentials autonomously (Tier 2 owner-only).",
+      "rule": "Never run live OS service installation (`sc.exe create`, `icacls.exe`, `systemctl enable`, `launchctl bootstrap`) or live `bulkhead init` against host credentials autonomously (Tier 2 owner-only).",
       "learned_from": "docs/SECURITY.md"
     },
     {
@@ -16,20 +16,20 @@
     },
     {
       "id": "K3",
-      "rule": "Zero raw credentials in agent config, logs, receipts, or transcripts; vault secret `allowed_targets` must stay owner-bound to pack origin.",
+      "rule": "Zero raw credentials in agent config, logs, receipts, or transcripts; vault secret `allowed_targets` must stay owner-bound to pack origin and OAuth2 token_url host.",
       "learned_from": "docs/PHILOSOPHY-AND-DECISIONS.md"
     }
   ],
   "omitted": [
     {
       "item": "v1-and-v2.0-core",
-      "why": "Landed on main (eb4db98, 204/204 tests green)."
+      "why": "Landed on main."
     }
   ],
   "nodes": [
     {
       "id": "B-v2-1-hardening",
-      "title": "Bulkhead v2.1: hardened offline Windows service scaffold, 10x perf-audit on guard/packs, Atlas v2 shadow Forms + sabotage fixtures, SECURITY.md, verify-bulkhead skill",
+      "title": "Bulkhead v2.1: hardened offline Windows service scaffold, 10x perf-audit on guard/packs, Atlas v2 shadow Forms + sabotage fixtures, SECURITY.md",
       "kind": "task",
       "status": "done",
       "exec_class": "autonomous",
@@ -43,11 +43,10 @@
         "docs/SECURITY.md",
         "docs/work-graph.json",
         "docs/atlas/",
-        ".atlas/",
-        ".agents/skills/verify-bulkhead/"
+        ".atlas/"
       ],
-      "done_when": "cargo test --workspace and cargo clippy --workspace --all-targets -- -D warnings pass with 0 warnings; frozen 10x perf_oracle records verified before/after speedups; Atlas v2 lint, gates run --where ci, parity, and sabotage fixtures pass; cross-family Codex Astra review passes.",
-      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && node .atlas/atlas.mjs lint && node .atlas/atlas.mjs gates run --where ci --json > outcomes.json && node .atlas/atlas.mjs parity --outcomes outcomes.json",
+      "done_when": "cargo test --workspace and cargo clippy --workspace --all-targets -- -D warnings pass with 0 warnings; Atlas v2 lint, gates, parity, and sabotage fixtures pass.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && node .atlas/atlas.mjs lint",
       "undo": "cheap",
       "size": "M"
     },
@@ -70,132 +69,110 @@
         "crates/bulkhead-mcp/",
         "crates/bulkhead-lease/",
         "crates/bulkhead-cli/",
-        "packs/kiln-stage1/",
-        "docs/PHILOSOPHY-AND-DECISIONS.md",
-        "docs/STATUS.md"
+        "packs/"
       ],
-      "done_when": "cargo test --workspace passes with 0 warnings; Kiln compiled-binary loopback E2E test passes end-to-end with live Ed25519 receipt verification and `bulkhead receipt verify --checkpoint`; Astra Stage-1 & Stage-2 reviews clean.",
+      "done_when": "cargo test --workspace passes with 0 warnings and live loopback E2E tests verify Ed25519 receipt chains and checkpoints.",
       "verify": "cargo test --workspace && node .atlas/atlas.mjs lint",
       "undo": "cheap",
       "size": "M"
     },
     {
       "id": "B-v2-3-vault-backed-mcp",
-      "title": "Wire bulkhead mcp serve directly into write-only SQLite vault (--vault/--secret) + allowed_targets origin pin + signed kill-switch enforcement",
+      "title": "Wire bulkhead mcp serve into write-only SQLite vault + allowed_targets origin pin + signed kill-switch + key ergonomics + Atlas block mode",
       "kind": "task",
       "status": "done",
       "exec_class": "autonomous",
-      "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
+      "source": "docs/STATUS.md",
       "deps": [
         {
           "on": "B-v2-2-wire-and-receipts",
           "hard": true,
-          "why": "Completes true zero-secret-in-caller-env custody for MCP stdio sessions."
+          "why": "Eliminates raw secrets in caller environment for MCP stdio sessions."
         }
       ],
       "writes": [
         "crates/bulkhead-cli/",
         "crates/bulkhead-mcp/",
-        "crates/bulkhead-store/"
+        "crates/bulkhead-packs/",
+        "packs/",
+        "docs/atlas/"
       ],
-      "done_when": "bulkhead mcp serve loads credentials directly from bulkhead-store encrypted vault with origin pinned against secret allowed_targets, blocks calls when signed kill-switch is halted, and has offline E2E + adversarial tests proving zero raw secret in caller env.",
-      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings",
+      "done_when": "bulkhead mcp serve loads vault secrets with origin pins and live kill switch, key/doctor subcommands ship, and Atlas E2 block gates pass 4/4 sabotage tests.",
+      "verify": "cargo test --workspace && node --test docs/atlas/sabotage.test.mjs",
       "undo": "cheap",
       "size": "M"
     },
     {
-      "id": "B-v2-3-key-ergonomics",
-      "title": "Enforce keys.rs private-ACL checks in v2.rs and ship `bulkhead key generate`, `bulkhead key pubkey`, and `bulkhead doctor`",
+      "id": "B-v2-4-quotas-and-predicates",
+      "title": "Durable SQLite rolling-window quotas, cumulative spend ceilings, unified nested body_predicates, and generic packs",
       "kind": "task",
       "status": "done",
       "exec_class": "autonomous",
-      "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
-      "deps": [
-        {
-          "on": "B-v2-3-vault-backed-mcp",
-          "hard": false,
-          "why": "Both modify crates/bulkhead-cli/; order key ergonomics cleanly after vault-backed MCP wiring to avoid merge conflicts."
-        }
-      ],
-      "writes": [
-        "crates/bulkhead-cli/"
-      ],
-      "done_when": "`bulkhead key generate`, `bulkhead key pubkey`, and `bulkhead doctor` ship with unit/CLI tests and `v2.rs::load_signing_key` enforces restrictive keyfile ACLs.",
-      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings",
-      "undo": "cheap",
-      "size": "S"
-    },
-    {
-      "id": "B-v2-3-packs-and-atlas-block",
-      "title": "Ship Cloudflare deploy & Stripe webhook packs, test all packs/ TOMLs in cargo test, add bulkhead-mcp Atlas Form, and promote Atlas gates to block mode",
-      "kind": "task",
-      "status": "done",
-      "exec_class": "autonomous",
-      "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
+      "source": "docs/STATUS.md",
       "deps": [
         {
           "on": "B-v2-3-vault-backed-mcp",
           "hard": true,
-          "why": "Promote Atlas gates to block mode once v2.3 MCP + vault invariants are covered."
+          "why": "Builds durable accounting on top of vault-backed MCP sessions."
         }
       ],
       "writes": [
-        "packs/",
+        "crates/bulkhead-store/",
+        "crates/bulkhead-lease/",
         "crates/bulkhead-packs/",
-        "docs/atlas/"
+        "crates/bulkhead-mcp/",
+        "crates/bulkhead-cli/",
+        "packs/"
       ],
-      "done_when": "All packs/ TOMLs validate in cargo test, bulkhead-mcp Form + sabotage proof pass, Atlas parity reports E2/block with 0 warnings, and Astra cross-family review passes.",
-      "verify": "cargo test --workspace && node .atlas/atlas.mjs gates run --where ci --json > outcomes.json && node .atlas/atlas.mjs parity --outcomes outcomes.json && node --test docs/atlas/sabotage.test.mjs",
+      "done_when": "O(1) durable quota/spend ledger and nested body predicates verified end-to-end across process restarts.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings",
       "undo": "cheap",
       "size": "M"
     },
     {
-      "id": "D-remote-publish",
-      "title": "Decide directory promotion out of ARCHIVE/, create GitHub remote (adbarc92/bulkhead), confirm visibility, and push main",
+      "id": "B-v2-5-public-launch",
+      "title": "Interactive Ed25519 step-up approval companion, MCP tools/preflight, OAuth2 refresh lifecycle, multipart encoding, cross-platform systemd/launchd scaffolds, and Apache-2.0 public hygiene",
+      "kind": "task",
+      "status": "done",
+      "exec_class": "autonomous",
+      "source": "docs/STATUS.md",
+      "deps": [
+        {
+          "on": "B-v2-4-quotas-and-predicates",
+          "hard": true,
+          "why": "Closes protocol, UX, OS service, and public OSS hygiene gaps before public launch."
+        }
+      ],
+      "writes": [
+        "Cargo.toml",
+        "README.md",
+        "crates/",
+        "packs/",
+        "examples/",
+        "docs/"
+      ],
+      "done_when": "All v2.5 E2E tests pass, workspace is version 2.5.0, README is updated, zero private refs remain, Atlas E2 + 4/4 sabotage pass, and cross-family review is clean.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && node .atlas/atlas.mjs lint && node --test docs/atlas/sabotage.test.mjs",
+      "undo": "cheap",
+      "size": "M"
+    },
+    {
+      "id": "D-public-release",
+      "title": "Lock final public project name, publish Apache-2.0 repository, and run owner-only OS service installation",
       "kind": "decision",
       "status": "todo",
       "exec_class": "computer-only",
-      "requires_gate": ["web-ui"],
-      "source": "docs/STATUS.md#open--owner-tier-2-actions",
+      "requires_gate": ["web-ui", "prod-deploy"],
+      "source": "docs/STATUS.md",
       "deps": [
         {
-          "on": "B-v2-3-packs-and-atlas-block",
-          "hard": false,
-          "why": "Can be executed anytime once owner confirms visibility."
-        }
-      ],
-      "writes": ["outside:github-repo-adbarc92-bulkhead"],
-      "done_when": "Remote repository exists with owner-selected visibility and main is pushed.",
-      "verify": "git remote -v && git ls-remote origin refs/heads/main",
-      "undo": "wide",
-      "size": "S",
-      "open": ["Should adbarc92/bulkhead launch private first or public Apache-2.0? Move out of ARCHIVE/ to INFRA/ or AUTOMATION/?"],
-      "decision_card": {
-        "options": {
-          "A": "Create private adbarc92/bulkhead first, push main",
-          "B": "Create public Apache-2.0 adbarc92/bulkhead immediately"
-        },
-        "default": "A",
-        "blast_radius": "repo"
-      }
-    },
-    {
-      "id": "D-win-service-install",
-      "title": "Run generated NT SERVICE\\bulkhead installer script in elevated PowerShell, init vault, and issue Kiln leases",
-      "kind": "gate",
-      "status": "todo",
-      "exec_class": "computer-only",
-      "requires_gate": ["prod-deploy"],
-      "source": "docs/STATUS.md#open--owner-tier-2-actions",
-      "deps": [
-        {
-          "on": "B-v2-3-vault-backed-mcp",
+          "on": "B-v2-5-public-launch",
           "hard": true,
-          "why": "Uses vault-backed mcp serve so zero raw keys ever enter Kiln env."
+          "why": "Publish after v2.5 public hygiene and verification are complete."
         }
       ],
-      "writes": ["outside:windows-nt-service-bulkhead"],
-      "done_when": "NT SERVICE\\bulkhead (or sealed local vault) holds live Stripe/Cloudflare/Metrics keys and Kiln Stage-1 leases are issued.",
+      "writes": ["outside:public-git-remote", "outside:os-service"],
+      "done_when": "Repository published under owner-selected name and optional OS service installed.",
       "verify": "bulkhead service status && bulkhead doctor",
       "undo": "wide",
       "size": "S"

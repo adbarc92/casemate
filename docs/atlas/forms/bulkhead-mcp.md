@@ -1,6 +1,6 @@
 ---
 form: bulkhead-mcp
-owner: alex
+owner: maintainers
 status: active
 globs: ["crates/bulkhead-mcp/**"]
 level: E2

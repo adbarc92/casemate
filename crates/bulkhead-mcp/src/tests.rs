@@ -92,7 +92,7 @@ fn stdio_session_lists_only_permitted_tools_and_projects_signed_results() {
     assert!(!wire.contains(SECRET));
     let replies:Vec<Value>=wire.lines().map(|l|serde_json::from_str(l).unwrap()).collect();
     assert_eq!(replies.len(),3);
-    assert_eq!(replies[0]["result"],json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"bulkhead","version":"2.0.0"},"capabilities":{"tools":{}}}));
+    assert_eq!(replies[0]["result"],json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"bulkhead","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}}));
     let tools=replies[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(),2);
     assert_eq!(tools[0]["name"],READ);

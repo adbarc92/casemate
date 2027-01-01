@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-adapters"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-cli"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-core"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "chrono",
  "hex",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-crypto"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-guard"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-lease"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-mcp"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "base64 0.22.1",
  "bulkhead-core",
@@ -370,11 +370,12 @@ dependencies = [
  "toml",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "bulkhead-packs"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "aho-corasick",
  "bulkhead-core",
@@ -391,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-server"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -418,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "bulkhead-store"
-version = "0.1.0"
+version = "2.5.0"
 dependencies = [
  "bulkhead-core",
  "chrono",

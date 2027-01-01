@@ -845,10 +845,10 @@ mod tests {
             assert!(!is_valid_sid(bad), "{bad}");
         }
         assert_eq!(
-            parse_whoami_sid(&format!("\"host\\alex\",\"{SID}\"\r\n")).unwrap(),
+            parse_whoami_sid(&format!("\"host\\alice\",\"{SID}\"\r\n")).unwrap(),
             SID
         );
-        assert!(parse_whoami_sid("\"host\\alex\",\"S-1-5-21-x\"\r\n").is_err());
+        assert!(parse_whoami_sid("\"host\\alice\",\"S-1-5-21-x\"\r\n").is_err());
         assert!(parse_whoami_sid("").is_err());
         assert!(parse_whoami_sid(&format!("\"a\",\"{SID}\"\r\n\"b\",\"{SID}\"\r\n")).is_err());
     }
@@ -910,9 +910,9 @@ mod tests {
 
     #[test]
     fn verbatim_paths_allowed_but_wildcards_rejected() {
-        reject_wildcards(r"\\?\C:\Users\alex\keys\master.key").unwrap();
+        reject_wildcards(r"\\?\C:\Users\alice\keys\master.key").unwrap();
         reject_wildcards(r"\\?\UNC\server\share\master.key").unwrap();
-        reject_wildcards(r"C:\Users\alex\keys\master.key").unwrap();
+        reject_wildcards(r"C:\Users\alice\keys\master.key").unwrap();
         assert!(reject_wildcards(r"\\?\C:\keys\*").is_err());
         assert!(reject_wildcards(r"\\?\C:\keys\m?ster.key").is_err());
         assert!(reject_wildcards(r"C:\keys\*.key").is_err());

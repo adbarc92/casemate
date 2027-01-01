@@ -182,7 +182,7 @@ pub struct SyncManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncTargetSpec {
-    /// e.g., `cf-pages:cutcard`, `cf-worker:openbarclay-gateway`, `fly:my-app`
+    /// e.g., `cf-pages:web-app`, `cf-worker:acme-gateway`, `fly:my-app`
     pub target: String,
     /// Optional explicit environment/scope (e.g., `production`, `preview`)
     #[serde(default = "default_env")]

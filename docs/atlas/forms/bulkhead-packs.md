@@ -1,6 +1,6 @@
 ---
 form: bulkhead-packs
-owner: alex
+owner: maintainers
 status: active
 globs: ["crates/bulkhead-packs/**", "packs/**"]
 level: E2

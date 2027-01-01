@@ -56,6 +56,7 @@ pub enum BodyEncoding {
     Json,
     FormUrlEncoded,
     RawText,
+    Multipart,
 }
 
 fn is_default_body_encoding(enc: &BodyEncoding) -> bool {

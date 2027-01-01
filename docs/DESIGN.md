@@ -45,4 +45,4 @@ Unlike traditional secret vaults (which hand plaintext to processes) and MITM pr
 - `tests/security_redteam.rs` — Frozen adversarial red-team test oracle
 - `benches/hotpath_bench.rs` — Frozen performance & throughput benchmark oracle
 - `Dockerfile` & `docker-compose.yml` — Hardened non-root container (`cap_drop: ALL`, `read_only: true`)
-- `examples/eleuteria-pages.manifest.toml` — Declarative fleet manifest for all 8 Eleuteria Pages apps + gateway + revenue-engine
+- `examples/cloudflare-fleet.manifest.toml` — Declarative fleet manifest for multi-app Cloudflare Pages + Workers deployments

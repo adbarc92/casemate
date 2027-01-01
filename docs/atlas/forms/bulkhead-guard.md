@@ -1,6 +1,6 @@
 ---
 form: bulkhead-guard
-owner: alex
+owner: maintainers
 status: active
 globs: ["crates/bulkhead-guard/**"]
 level: E2

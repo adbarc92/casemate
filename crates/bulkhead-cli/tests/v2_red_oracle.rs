@@ -129,7 +129,7 @@ fn v2_cli_lease_verify_accepts_attenuated_and_rejects_wrong_owner() {
         max_delegation_depth: 2,
         rules: vec![OperationRule {
             operation: "github.pr.read".into(),
-            resources: vec!["openbarclay/bulkhead".into()],
+            resources: vec!["acme/app".into()],
             max_calls: 10,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
@@ -145,7 +145,7 @@ fn v2_cli_lease_verify_accepts_attenuated_and_rejects_wrong_owner() {
             AttenuationParams {
                 actor_id: "subagent-reviewer".into(),
                 allowed_operations: Some(vec!["github.pr.read".into()]),
-                allowed_resources: Some(vec!["openbarclay/bulkhead".into()]),
+                allowed_resources: Some(vec!["acme/app".into()]),
                 max_calls_cap: Some(3),
                 expires_at_cap: Some(now + Duration::minutes(10)),
                 delegable: false,

@@ -7,6 +7,7 @@ pub mod aws;
 pub mod error;
 pub mod http_executor;
 pub mod journal_store;
+pub mod oauth;
 pub mod runner;
 pub mod server;
 
@@ -15,6 +16,7 @@ pub use aws::*;
 pub use error::McpError;
 pub use http_executor::{render_path_template, HttpPackExecutor};
 pub use journal_store::PersistentReceiptStore;
+pub use oauth::{OAuth2CredentialManager, OAuth2PersistFn, OAuth2TokenRecord};
 pub use runner::*;
 pub use server::*;
 

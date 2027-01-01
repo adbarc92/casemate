@@ -43,7 +43,7 @@ fn concurrency_100_threads_exact_lease_budget_enforcement() {
         max_delegation_depth: 0,
         rules: vec![OperationRule {
             operation: "github.pr.read".into(),
-            resources: vec!["openbarclay/bulkhead".into()],
+            resources: vec!["acme/app".into()],
             max_calls: 7,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
@@ -68,7 +68,7 @@ fn concurrency_100_threads_exact_lease_budget_enforcement() {
         let d = denied.clone();
         handles.push(thread::spawn(move || {
             b.wait();
-            match eval.authorize("github.pr.read", "openbarclay/bulkhead", now) {
+            match eval.authorize("github.pr.read", "acme/app", now) {
                 Ok(_) => a.fetch_add(1, Ordering::SeqCst),
                 Err(_) => d.fetch_add(1, Ordering::SeqCst),
             };
@@ -122,7 +122,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
         rules: vec![
             OperationRule {
                 operation: "github.pr.read".into(),
-                resources: vec!["openbarclay/bulkhead".into()],
+                resources: vec!["acme/app".into()],
                 max_calls: 10,
                 step_up: false,
                 risk_class: RiskClass::ReadOnly,
@@ -131,7 +131,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
             },
             OperationRule {
                 operation: "github.pr.review.submit".into(),
-                resources: vec!["openbarclay/bulkhead".into()],
+                resources: vec!["acme/app".into()],
                 max_calls: 2,
                 step_up: true,
                 risk_class: RiskClass::ExternalVisible,
@@ -179,7 +179,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
             "--op",
             "github.pr.read",
             "--resource",
-            "openbarclay/bulkhead",
+            "acme/app",
             "--max-calls-cap",
             "5",
             "--out",
@@ -214,7 +214,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
                     "number": 42,
                     "title": format!("Fix bug (echoed {secret_srv})"),
                     "state": "open",
-                    "user": { "login": "alex", "email": "private@example.com" },
+                    "user": { "login": "alice", "email": "private@example.com" },
                     "head": { "sha": "abc123" },
                     "base": { "ref": "main" },
                     "secret_internal_field": "MUST_BE_STRIPPED"
@@ -225,7 +225,7 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
                     "number": 43,
                     "title": "https://s3.amazonaws.com/logs?X-Amz-Signature=deadbeef",
                     "state": "open",
-                    "user": { "login": "alex" },
+                    "user": { "login": "alice" },
                     "head": { "sha": "def456" },
                     "base": { "ref": "main" }
                 })
@@ -281,19 +281,19 @@ fn live_e2e_mcp_serve_issue_attenuate_http_projection_dos_and_receipt_verify() {
         // (c) valid github.pr.read -> must inject auth, strip unknown fields, scrub echoed secret, emit receipt
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"openbarclay/bulkhead","owner":"openbarclay","repo":"bulkhead","pull_number":42}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"acme/app","owner":"acme","repo":"app","pull_number":42}}}}}}"#
         )
         .unwrap();
         // (d) path-traversal injection attempt -> must be denied before hitting upstream
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"openbarclay/bulkhead","owner":"../evil","repo":"bulkhead","pull_number":42}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"acme/app","owner":"../evil","repo":"app","pull_number":42}}}}}}"#
         )
         .unwrap();
         // (e) capability URL returned by upstream -> must be blocked (-32002)
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"openbarclay/bulkhead","owner":"openbarclay","repo":"bulkhead","pull_number":43}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"acme/app","owner":"acme","repo":"app","pull_number":43}}}}}}"#
         )
         .unwrap();
         // (f) oversized >1 MiB DoS line -> must return -32600 without crashing
@@ -399,7 +399,7 @@ fn v2_perf_oracle_lease_projection_and_receipt_throughput() {
         max_delegation_depth: 0,
         rules: vec![OperationRule {
             operation: "github.pr.read".into(),
-            resources: vec!["openbarclay/bulkhead".into()],
+            resources: vec!["acme/app".into()],
             max_calls: 10_000,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
@@ -427,7 +427,7 @@ fn v2_perf_oracle_lease_projection_and_receipt_throughput() {
     let raw = json!({
         "number": 100,
         "title": "Perf test ghp_PERF_SECRET_999988887777",
-        "user": { "login": "alex", "extra": "drop" },
+        "user": { "login": "alice", "extra": "drop" },
         "noise_1": "drop",
         "noise_2": "drop"
     });
@@ -450,7 +450,7 @@ fn v2_perf_oracle_lease_projection_and_receipt_throughput() {
             lease_id: "perf-lease".into(),
             delegation_depth: 0,
             operation: "github.pr.read".into(),
-            resource: "openbarclay/bulkhead".into(),
+            resource: "acme/app".into(),
             contract: CustodyContract::Brokered,
             decision: ActionDecision::Allowed,
             outcome: "ok".into(),

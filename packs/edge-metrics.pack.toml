@@ -1,0 +1,22 @@
+# Bulkhead Capability Pack — Edge Visitor Metrics (Read-Only)
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Strictly isolated from write credentials: authenticates only with a read-only
+# `METRICS_READ_TOKEN` against `/api/metrics/{project_id}`.
+# Replace `origin` with your deployed edge metrics origin before live use.
+
+id = "edge-metrics"
+version = "1.0.0"
+trust_tier = "AuditedRegistry"
+origin = "https://metrics.example.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "edge.metrics.read"
+method = "GET"
+path_template = "/api/metrics/{project_id}"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["project_id"]
+response_projection = ["qualifiedVisitors", "updatedAt"]
+deny_capability_urls = true

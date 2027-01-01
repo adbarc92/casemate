@@ -1,0 +1,49 @@
+# Declarative Multi-App Cloudflare Workers + Pages Secret Sync Manifest
+# ZERO raw secret values live here — only vault secret names & public origin URLs.
+# Plan:    bulkhead sync --manifest examples/cloudflare-fleet.manifest.toml --dry-run
+# Approve: bulkhead approve --manifest examples/cloudflare-fleet.manifest.toml --key owner.ed25519 --out seal.json
+# Execute: bulkhead sync --manifest examples/cloudflare-fleet.manifest.toml --approval seal.json
+
+version = 1
+tenant = "acme"
+vault = "prod"
+
+[[targets]]
+target = "cf-worker:acme-gateway"
+environment = "production"
+[targets.auth_secrets]
+api_token = "CLOUDFLARE_API_TOKEN"
+account_id = "CLOUDFLARE_ACCOUNT_ID"
+[targets.secrets]
+STRIPE_SECRET_KEY = "STRIPE_SECRET_KEY"
+STRIPE_WEBHOOK_SECRET = "STRIPE_WEBHOOK_SECRET"
+AI_API_KEY = "AI_API_KEY"
+RESTORE_VERIFY_SECRET = "GATEWAY_RESTORE_VERIFY_SECRET"
+RESEND_API_KEY = "RESEND_API_KEY"
+
+[[targets]]
+target = "cf-pages:web-app"
+environment = "production"
+[targets.auth_secrets]
+api_token = "CLOUDFLARE_API_TOKEN"
+account_id = "CLOUDFLARE_ACCOUNT_ID"
+[targets.secrets]
+STRIPE_SECRET_KEY = "STRIPE_SECRET_KEY"
+STRIPE_PRICE_ID = "WEBAPP_STRIPE_PRICE_ID"
+LICENSE_SECRET = "WEBAPP_LICENSE_SECRET"
+LEAD_SALT = "WEBAPP_LEAD_SALT"
+[targets.plain_vars]
+APP_ORIGIN = "https://web-app.pages.dev"
+
+[[targets]]
+target = "cf-pages:billing-portal"
+environment = "production"
+[targets.auth_secrets]
+api_token = "CLOUDFLARE_API_TOKEN"
+account_id = "CLOUDFLARE_ACCOUNT_ID"
+[targets.secrets]
+STRIPE_SECRET_KEY = "STRIPE_SECRET_KEY"
+STRIPE_WEBHOOK_SECRET = "BILLING_STRIPE_WEBHOOK_SECRET"
+[targets.plain_vars]
+APP_USER_AGENT = "AcmeBilling/1.0"
+ENTITLEMENT_FORWARD_URL = "https://acme-gateway.workers.dev/api/webhook"

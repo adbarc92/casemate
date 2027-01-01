@@ -312,11 +312,11 @@ fn secret_metadata_and_newline_handling() {
 }
 
 #[test]
-fn eleuteria_fleet_plan() {
+fn cloudflare_fleet_plan() {
     let f = Fixture::new();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/eleuteria-pages.manifest.toml"
+        "/../../examples/cloudflare-fleet.manifest.toml"
     );
     let manifest: SyncManifest = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let plan = f.ok(&["sync", "--manifest", path, "--dry-run"]);
@@ -325,7 +325,7 @@ fn eleuteria_fleet_plan() {
         canonical_sha256_hex(&manifest).unwrap()
     );
     let targets = plan["targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 9);
+    assert_eq!(targets.len(), 3);
     for (t, spec) in targets.iter().zip(&manifest.targets) {
         let names: BTreeSet<_> = spec
             .auth_secrets

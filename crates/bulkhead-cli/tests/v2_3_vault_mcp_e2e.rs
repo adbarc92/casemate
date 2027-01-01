@@ -110,7 +110,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
                 "set",
                 "GITHUB_API_TOKEN",
                 "--tenant",
-                "kiln",
+                "acme",
                 "--vault",
                 "prod",
                 "--targets",
@@ -134,7 +134,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
     let now = Utc::now();
     let spec = LeaseSpec {
         lease_id: "vault-mcp-e2e-lease".into(),
-        principal: "kiln-agent".into(),
+        principal: "acme-agent".into(),
         issued_at: now - Duration::minutes(1),
         expires_at: now + Duration::minutes(30),
         policy_version: "v2.3".into(),
@@ -143,7 +143,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
         max_delegation_depth: 0,
         rules: vec![OperationRule {
             operation: "github.pr.read".into(),
-            resources: vec!["openbarclay/bulkhead".into()],
+            resources: vec!["acme/app".into()],
             max_calls: 10,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
@@ -198,7 +198,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
             "number": 99,
             "title": format!("Vault custody OK ({secret_expected})"),
             "state": "open",
-            "user": { "login": "alex" },
+            "user": { "login": "alice" },
             "head": { "sha": "deadbeef" },
             "base": { "ref": "main" }
         })
@@ -230,7 +230,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
             "--secret",
             "GITHUB_API_TOKEN",
             "--tenant",
-            "kiln",
+            "acme",
             "--vault",
             "prod",
             "--receipts-file",
@@ -252,7 +252,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
     // Call #1 while killswitch is level 0 -> succeeds, injects vault secret, scrubs echo.
     writeln!(
         stdin,
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"openbarclay/bulkhead","owner":"openbarclay","repo":"bulkhead","pull_number":99}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"acme/app","owner":"acme","repo":"app","pull_number":99}}}}}}"#
     )
     .unwrap();
     stdin.flush().unwrap();
@@ -289,7 +289,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
     // Call #2 on the SAME already-running MCP daemon -> MUST immediately block with -32003!
     writeln!(
         stdin,
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"openbarclay/bulkhead","owner":"openbarclay","repo":"bulkhead","pull_number":100}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"github.pr.read","arguments":{{"resource":"acme/app","owner":"acme","repo":"app","pull_number":100}}}}}}"#
     )
     .unwrap();
     stdin.flush().unwrap();
@@ -332,7 +332,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
     assert_eq!(audit_verify["valid"], true);
     let audit_list = run_json({
         let mut c = bin_clean(root);
-        c.args(["audit", "list", "--tenant", "kiln"]);
+        c.args(["audit", "list", "--tenant", "acme"]);
         c
     });
     assert!(!audit_list.to_string().contains(vault_secret));
@@ -351,7 +351,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
             "--secret",
             "GITHUB_API_TOKEN",
             "--tenant",
-            "kiln",
+            "acme",
             "--vault",
             "prod",
             "--lease",
@@ -395,7 +395,7 @@ fn vault_backed_mcp_serve_zero_env_secret_live_killswitch_and_doctor() {
             "--secret",
             "GITHUB_API_TOKEN",
             "--tenant",
-            "kiln",
+            "acme",
             "--vault",
             "prod",
             "--lease",
@@ -439,7 +439,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
                 "set",
                 "STRIPE_API_KEY",
                 "--tenant",
-                "kiln",
+                "acme",
                 "--vault",
                 "prod",
                 "--targets",
@@ -470,7 +470,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
         max_delegation_depth: 0,
         rules: vec![OperationRule {
             operation: "github.pr.read".into(),
-            resources: vec!["openbarclay/bulkhead".into()],
+            resources: vec!["acme/app".into()],
             max_calls: 5,
             step_up: false,
             risk_class: RiskClass::ReadOnly,
@@ -514,7 +514,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
             "--secret",
             "STRIPE_API_KEY",
             "--tenant",
-            "kiln",
+            "acme",
             "--vault",
             "prod",
         ])
@@ -538,7 +538,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
                 "set",
                 "GITHUB_PROD_ONLY",
                 "--tenant",
-                "kiln",
+                "acme",
                 "--vault",
                 "prod",
                 "--targets",
@@ -566,7 +566,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
             "--secret",
             "GITHUB_PROD_ONLY",
             "--tenant",
-            "kiln",
+            "acme",
             "--vault",
             "prod",
             "--loopback-override",
@@ -591,7 +591,7 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
             "--secret",
             "STRIPE_API_KEY",
             "--tenant",
-            "kiln",
+            "acme",
             "--vault",
             "prod",
         ])

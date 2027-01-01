@@ -1,12 +1,11 @@
-# Bulkhead Capability Pack for Kiln Multi-Tenant Cloudflare Stage-1 Storefront Router
+# Bulkhead Capability Pack — Multi-Tenant Cloudflare KV Router
 # Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
-# Scoped strictly to storefront KV bundle writes (`probe:*` keys within the lease-bound
-# `cf-kv:{account_id}/{namespace_id}` resource). Visitor counters live exclusively in the
-# Worker's Durable Object and are read via the separate `worker-metrics-stage1.pack.toml` broker.
+# Scoped strictly to prefix-pinned KV writes (`app:*` keys within the lease-bound
+# `cf-kv:{account_id}/{namespace_id}` resource).
 
-id = "cloudflare-stage1"
+id = "cloudflare-kv-router"
 version = "2.0.0"
-trust_tier = "LocalCompiled"
+trust_tier = "AuditedRegistry"
 origin = "https://api.cloudflare.com"
 auth_placement = "BearerHeader"
 
@@ -21,7 +20,7 @@ allowed_params = ["account_id", "namespace_id", "key_name", "body"]
 response_projection = ["success"]
 deny_capability_urls = true
 resource_template = "cf-kv:{account_id}/{namespace_id}"
-param_prefixes = { key_name = "probe:" }
+param_prefixes = { key_name = "app:" }
 
 # Destructive KV deletion and token minting remain denied by default.
 

@@ -239,6 +239,412 @@ fn validate_data_dir_path(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Strict ASCII allowlist for POSIX absolute paths embedded into systemd / launchd scripts.
+/// Rejects whitespace, shell metacharacters, quotes, XML delimiters, wildcards, trailing slashes,
+/// empty segments, and `.` / `..` traversal components.
+fn validate_posix_path(label: &str, raw: &str) -> Result<()> {
+    if raw.is_empty() || !raw.starts_with('/') || raw == "/" || raw.ends_with('/') {
+        bail!("{label} must be an absolute POSIX path without trailing slash");
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        bail!("{label} contains disallowed characters outside [A-Za-z0-9/._-]");
+    }
+    for segment in raw[1..].split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            bail!("{label} contains empty or traversal path segment");
+        }
+    }
+    Ok(())
+}
+
+fn validate_posix_user(user: &str) -> Result<()> {
+    if user.is_empty()
+        || user.len() > 32
+        || !user
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        bail!("service user must be a lowercase POSIX system account name (e.g. bulkhead or _bulkhead)");
+    }
+    if matches!(user, "root" | "daemon" | "nobody") {
+        bail!("service user must be a dedicated non-privileged account, not '{user}'");
+    }
+    Ok(())
+}
+
+fn validate_posix_data_dir(raw: &str) -> Result<()> {
+    validate_posix_path("data_dir", raw)?;
+    let segments: Vec<&str> = raw[1..].split('/').collect();
+    if segments.len() < 2 {
+        bail!("data_dir must be a dedicated subdirectory (at least two segments under '/')");
+    }
+    for forbidden in [
+        "/etc",
+        "/usr",
+        "/usr/local",
+        "/var",
+        "/var/lib",
+        "/var/db",
+        "/var/log",
+        "/home",
+        "/root",
+        "/tmp",
+        "/opt",
+        "/Users",
+        "/Library",
+        "/Library/Application",
+        "/System",
+        "/Applications",
+    ] {
+        if raw.eq_ignore_ascii_case(forbidden) {
+            bail!("data_dir must not target protected system directory '{raw}'");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemdServiceScaffold {
+    pub service_name: String,
+    pub user: String,
+    pub bin_path: String,
+    pub data_dir: String,
+}
+
+impl SystemdServiceScaffold {
+    pub fn new(
+        bin_path: impl Into<String>,
+        data_dir: impl Into<String>,
+        user: impl Into<String>,
+    ) -> Result<Self> {
+        let bin_path = bin_path.into();
+        let data_dir = data_dir.into();
+        let user = user.into();
+        validate_posix_path("bin_path", &bin_path)?;
+        validate_posix_data_dir(&data_dir)?;
+        validate_posix_user(&user)?;
+        Ok(Self {
+            service_name: "bulkhead".into(),
+            user,
+            bin_path,
+            data_dir,
+        })
+    }
+
+    pub fn for_uninstall(data_dir: impl Into<String>) -> Result<Self> {
+        let data_dir = data_dir.into();
+        validate_posix_data_dir(&data_dir)?;
+        Ok(Self {
+            service_name: "bulkhead".into(),
+            user: "bulkhead".into(),
+            bin_path: String::new(),
+            data_dir,
+        })
+    }
+
+    pub fn render_install_sh(&self) -> String {
+        format!(
+            r#"#!/usr/bin/env bash
+# Bulkhead Linux systemd Service Installer (Owner Tier-2 — run as root)
+set -euo pipefail
+
+SERVICE_NAME='{svc}'
+SERVICE_USER='{user}'
+BIN_PATH='{bin_path}'
+DATA_DIR='{data_dir}'
+KEYS_DIR="${{DATA_DIR}}/keys"
+DB_PATH="${{DATA_DIR}}/bulkhead.db"
+MARKER_PATH="${{DATA_DIR}}/.bulkhead-data-dir"
+UNIT_PATH="/etc/systemd/system/${{SERVICE_NAME}}.service"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Root privileges required to install ${{SERVICE_NAME}}.service" >&2
+  exit 1
+fi
+
+if [[ -e "${{DATA_DIR}}" ]]; then
+  if [[ -L "${{DATA_DIR}}" || ! -d "${{DATA_DIR}}" ]]; then
+    echo "Refusing install: '${{DATA_DIR}}' must be a real directory (not a symlink or file)." >&2
+    exit 1
+  fi
+  if [[ -n "$(ls -A "${{DATA_DIR}}")" ]]; then
+    if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "bulkhead-managed-data-dir" ]]; then
+      echo "Refusing to adopt non-empty unmanaged directory '${{DATA_DIR}}'." >&2
+      exit 1
+    fi
+  fi
+fi
+
+if ! id -u "${{SERVICE_USER}}" >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin "${{SERVICE_USER}}"
+fi
+
+install -d -m 0700 -o "${{SERVICE_USER}}" -g "${{SERVICE_USER}}" "${{DATA_DIR}}" "${{KEYS_DIR}}"
+printf '%s' 'bulkhead-managed-data-dir' > "${{MARKER_PATH}}"
+chown "${{SERVICE_USER}}:${{SERVICE_USER}}" "${{MARKER_PATH}}"
+chmod 0600 "${{MARKER_PATH}}"
+
+cat > "${{UNIT_PATH}}" <<'EOF'
+[Unit]
+Description=Bulkhead Agent Custody Broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={user}
+Group={user}
+ExecStart={bin_path} serve --db {data_dir}/bulkhead.db --keys-dir {data_dir}/keys
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={data_dir}
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+chmod 0644 "${{UNIT_PATH}}"
+systemctl daemon-reload
+systemctl enable --now "${{SERVICE_NAME}}.service"
+echo "Configured systemd service '${{SERVICE_NAME}}' as user '${{SERVICE_USER}}' with locked-down ${{DATA_DIR}}"
+"#,
+            svc = self.service_name,
+            user = self.user,
+            bin_path = self.bin_path,
+            data_dir = self.data_dir,
+        )
+    }
+
+    pub fn render_uninstall_sh(&self) -> String {
+        format!(
+            r#"#!/usr/bin/env bash
+# Bulkhead Linux systemd Service Uninstaller (Owner Tier-2 — run as root)
+set -euo pipefail
+
+SERVICE_NAME='{svc}'
+DATA_DIR='{data_dir}'
+MARKER_PATH="${{DATA_DIR}}/.bulkhead-data-dir"
+UNIT_PATH="/etc/systemd/system/${{SERVICE_NAME}}.service"
+PURGE_DATA=0
+
+if [[ "${{1:-}}" == "--purge-data" ]]; then
+  PURGE_DATA=1
+fi
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Root privileges required to uninstall ${{SERVICE_NAME}}.service" >&2
+  exit 1
+fi
+
+if [[ "${{PURGE_DATA}}" -eq 1 && -e "${{DATA_DIR}}" ]]; then
+  if [[ -L "${{DATA_DIR}}" || ! -d "${{DATA_DIR}}" ]]; then
+    echo "Refusing --purge-data: '${{DATA_DIR}}' is not a real directory." >&2
+    exit 1
+  fi
+  if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "bulkhead-managed-data-dir" ]]; then
+    echo "Refusing --purge-data: missing exact Bulkhead ownership marker '${{MARKER_PATH}}'." >&2
+    exit 1
+  fi
+fi
+
+systemctl disable --now "${{SERVICE_NAME}}.service" 2>/dev/null || true
+rm -f "${{UNIT_PATH}}"
+systemctl daemon-reload
+
+if [[ "${{PURGE_DATA}}" -eq 1 && -d "${{DATA_DIR}}" ]]; then
+  rm -rf -- "${{DATA_DIR}}"
+fi
+echo "Removed systemd service '${{SERVICE_NAME}}'"
+"#,
+            svc = self.service_name,
+            data_dir = self.data_dir,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchdServiceScaffold {
+    pub label: String,
+    pub user: String,
+    pub bin_path: String,
+    pub data_dir: String,
+}
+
+impl LaunchdServiceScaffold {
+    pub fn new(
+        bin_path: impl Into<String>,
+        data_dir: impl Into<String>,
+        user: impl Into<String>,
+    ) -> Result<Self> {
+        let bin_path = bin_path.into();
+        let data_dir = data_dir.into();
+        let user = user.into();
+        validate_posix_path("bin_path", &bin_path)?;
+        validate_posix_data_dir(&data_dir)?;
+        validate_posix_user(&user)?;
+        Ok(Self {
+            label: "com.bulkhead.broker".into(),
+            user,
+            bin_path,
+            data_dir,
+        })
+    }
+
+    pub fn for_uninstall(data_dir: impl Into<String>) -> Result<Self> {
+        let data_dir = data_dir.into();
+        validate_posix_data_dir(&data_dir)?;
+        Ok(Self {
+            label: "com.bulkhead.broker".into(),
+            user: "_bulkhead".into(),
+            bin_path: String::new(),
+            data_dir,
+        })
+    }
+
+    pub fn render_install_sh(&self) -> String {
+        format!(
+            r#"#!/usr/bin/env bash
+# Bulkhead macOS launchd LaunchDaemon Installer (Owner Tier-2 — run with sudo)
+set -euo pipefail
+
+LABEL='{label}'
+SERVICE_USER='{user}'
+BIN_PATH='{bin_path}'
+DATA_DIR='{data_dir}'
+KEYS_DIR="${{DATA_DIR}}/keys"
+MARKER_PATH="${{DATA_DIR}}/.bulkhead-data-dir"
+PLIST_PATH="/Library/LaunchDaemons/${{LABEL}}.plist"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Root privileges (sudo) required to install ${{LABEL}}" >&2
+  exit 1
+fi
+
+if [[ -e "${{DATA_DIR}}" ]]; then
+  if [[ -L "${{DATA_DIR}}" || ! -d "${{DATA_DIR}}" ]]; then
+    echo "Refusing install: '${{DATA_DIR}}' must be a real directory (not a symlink or file)." >&2
+    exit 1
+  fi
+  if [[ -n "$(ls -A "${{DATA_DIR}}")" ]]; then
+    if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "bulkhead-managed-data-dir" ]]; then
+      echo "Refusing to adopt non-empty unmanaged directory '${{DATA_DIR}}'." >&2
+      exit 1
+    fi
+  fi
+fi
+
+if ! dscl . -read "/Users/${{SERVICE_USER}}" >/dev/null 2>&1; then
+  sysadminctl -addUser "${{SERVICE_USER}}" -shell /usr/bin/false -home /var/empty || true
+fi
+
+install -d -m 0700 -o "${{SERVICE_USER}}" "${{DATA_DIR}}" "${{KEYS_DIR}}"
+printf '%s' 'bulkhead-managed-data-dir' > "${{MARKER_PATH}}"
+chown "${{SERVICE_USER}}" "${{MARKER_PATH}}"
+chmod 0600 "${{MARKER_PATH}}"
+
+cat > "${{PLIST_PATH}}" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>UserName</key>
+  <string>{user}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{bin_path}</string>
+    <string>serve</string>
+    <string>--db</string>
+    <string>{data_dir}/bulkhead.db</string>
+    <string>--keys-dir</string>
+    <string>{data_dir}/keys</string>
+  </array>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+EOF
+
+chown root:wheel "${{PLIST_PATH}}"
+chmod 0644 "${{PLIST_PATH}}"
+launchctl bootout system "${{PLIST_PATH}}" 2>/dev/null || true
+launchctl bootstrap system "${{PLIST_PATH}}"
+echo "Configured macOS LaunchDaemon '${{LABEL}}' as user '${{SERVICE_USER}}' with locked-down ${{DATA_DIR}}"
+"#,
+            label = self.label,
+            user = self.user,
+            bin_path = self.bin_path,
+            data_dir = self.data_dir,
+        )
+    }
+
+    pub fn render_uninstall_sh(&self) -> String {
+        format!(
+            r#"#!/usr/bin/env bash
+# Bulkhead macOS launchd LaunchDaemon Uninstaller (Owner Tier-2 — run with sudo)
+set -euo pipefail
+
+LABEL='{label}'
+DATA_DIR='{data_dir}'
+MARKER_PATH="${{DATA_DIR}}/.bulkhead-data-dir"
+PLIST_PATH="/Library/LaunchDaemons/${{LABEL}}.plist"
+PURGE_DATA=0
+
+if [[ "${{1:-}}" == "--purge-data" ]]; then
+  PURGE_DATA=1
+fi
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Root privileges (sudo) required to uninstall ${{LABEL}}" >&2
+  exit 1
+fi
+
+if [[ "${{PURGE_DATA}}" -eq 1 && -e "${{DATA_DIR}}" ]]; then
+  if [[ -L "${{DATA_DIR}}" || ! -d "${{DATA_DIR}}" ]]; then
+    echo "Refusing --purge-data: '${{DATA_DIR}}' is not a real directory." >&2
+    exit 1
+  fi
+  if [[ -L "${{MARKER_PATH}}" || ! -f "${{MARKER_PATH}}" || "$(cat "${{MARKER_PATH}}")" != "bulkhead-managed-data-dir" ]]; then
+    echo "Refusing --purge-data: missing exact Bulkhead ownership marker '${{MARKER_PATH}}'." >&2
+    exit 1
+  fi
+fi
+
+launchctl bootout system "${{PLIST_PATH}}" 2>/dev/null || true
+rm -f "${{PLIST_PATH}}"
+
+if [[ "${{PURGE_DATA}}" -eq 1 && -d "${{DATA_DIR}}" ]]; then
+  rm -rf -- "${{DATA_DIR}}"
+fi
+echo "Removed macOS LaunchDaemon '${{LABEL}}'"
+"#,
+            label = self.label,
+            data_dir = self.data_dir,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +737,102 @@ mod tests {
             assert!(
                 WindowsServiceScaffold::for_uninstall(bad).is_err(),
                 "expected rejection for for_uninstall data_dir={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_hardened_systemd_and_launchd_scripts_offline() {
+        let sd = SystemdServiceScaffold::new(
+            "/usr/local/bin/bulkhead",
+            "/var/lib/bulkhead",
+            "bulkhead",
+        )
+        .expect("valid systemd paths");
+        let sd_install = sd.render_install_sh();
+        assert!(sd_install.contains("ProtectSystem=strict"));
+        assert!(sd_install.contains("NoNewPrivileges=yes"));
+        assert!(sd_install.contains("UMask=0077"));
+        assert!(sd_install.contains("MemoryDenyWriteExecute=yes"));
+        assert!(sd_install.contains(".bulkhead-data-dir"));
+        assert!(sd_install.contains("bulkhead-managed-data-dir"));
+        assert!(sd_install.contains("User=bulkhead"));
+        let sd_un = SystemdServiceScaffold::for_uninstall("/var/lib/bulkhead")
+            .expect("valid uninstall dir")
+            .render_uninstall_sh();
+        assert!(sd_un.contains("--purge-data"));
+        assert!(sd_un.contains(".bulkhead-data-dir"));
+
+        let ld = LaunchdServiceScaffold::new(
+            "/usr/local/bin/bulkhead",
+            "/var/db/bulkhead",
+            "_bulkhead",
+        )
+        .expect("valid launchd paths");
+        let ld_install = ld.render_install_sh();
+        assert!(ld_install.contains("<string>com.bulkhead.broker</string>"));
+        assert!(ld_install.contains("<string>_bulkhead</string>"));
+        assert!(ld_install.contains("<integer>63</integer>"));
+        assert!(ld_install.contains(".bulkhead-data-dir"));
+        let ld_un = LaunchdServiceScaffold::for_uninstall("/var/db/bulkhead")
+            .expect("valid launchd uninstall dir")
+            .render_uninstall_sh();
+        assert!(ld_un.contains("launchctl bootout system"));
+        assert!(ld_un.contains(".bulkhead-data-dir"));
+    }
+
+    #[test]
+    fn rejects_posix_injection_traversal_and_system_roots_fail_closed() {
+        for bad_path in [
+            "",
+            "/",
+            "relative/path",
+            "/var/lib/bulkhead/",
+            "/var/lib/../etc/passwd",
+            "/var/lib/./bulkhead",
+            "/var/lib//bulkhead",
+            "/var/lib/bulkhead;rm -rf /",
+            "/var/lib/bulkhead$(id)",
+            "/var/lib/bulkhead`id`",
+            "/var/lib/bulkhead'x",
+            "/var/lib/bulkhead<xml>",
+            "/var/lib/bulkhead\nExecStart=/bin/sh",
+            "/var/lib/bulk head",
+        ] {
+            assert!(
+                SystemdServiceScaffold::new(bad_path, "/var/lib/bulkhead", "bulkhead").is_err(),
+                "expected systemd bin_path rejection for {bad_path:?}"
+            );
+            assert!(
+                SystemdServiceScaffold::new("/usr/local/bin/bulkhead", bad_path, "bulkhead")
+                    .is_err(),
+                "expected systemd data_dir rejection for {bad_path:?}"
+            );
+            assert!(
+                LaunchdServiceScaffold::new(bad_path, "/var/db/bulkhead", "_bulkhead").is_err(),
+                "expected launchd bin_path rejection for {bad_path:?}"
+            );
+            assert!(
+                LaunchdServiceScaffold::new("/usr/local/bin/bulkhead", bad_path, "_bulkhead")
+                    .is_err(),
+                "expected launchd data_dir rejection for {bad_path:?}"
+            );
+        }
+        for protected_dir in ["/etc", "/usr", "/var/lib", "/var/db", "/tmp", "/home", "/Library"] {
+            assert!(
+                SystemdServiceScaffold::for_uninstall(protected_dir).is_err(),
+                "expected systemd rejection for protected dir {protected_dir:?}"
+            );
+            assert!(
+                LaunchdServiceScaffold::for_uninstall(protected_dir).is_err(),
+                "expected launchd rejection for protected dir {protected_dir:?}"
+            );
+        }
+        for bad_user in ["", "root", "nobody", "daemon", "BadUser", "a;id", "-dash"] {
+            assert!(
+                SystemdServiceScaffold::new("/usr/local/bin/bulkhead", "/var/lib/bulkhead", bad_user)
+                    .is_err(),
+                "expected user rejection for {bad_user:?}"
             );
         }
     }

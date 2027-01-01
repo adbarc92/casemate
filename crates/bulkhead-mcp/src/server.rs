@@ -118,10 +118,11 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
         let result = match method {
             Some("initialize") => Ok(json!({
                 "protocolVersion":"2024-11-05",
-                "serverInfo":{"name":"bulkhead","version":"2.0.0"},
+                "serverInfo":{"name":"bulkhead","version":env!("CARGO_PKG_VERSION")},
                 "capabilities":{"tools":{}}
             })),
             Some("tools/list") => Ok(self.list()),
+            Some("tools/preflight") => self.preflight(&request["params"], now),
             Some("tools/call") => self.call(&request["params"],now),
             _ => return Some(rpc_error(id,-32601,"Method not found").to_string()),
         };
@@ -160,6 +161,93 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
                     "required":["resource"],"additionalProperties":false}})
             }).collect();
         json!({"tools":tools})
+    }
+
+    fn preflight(&self, params: &Value, now: DateTime<Utc>) -> Result<Value, McpError> {
+        let name = params["name"].as_str().ok_or_else(invalid_params)?;
+        let arguments = &params["arguments"];
+        let resource = arguments["resource"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid_params)?;
+
+        let deny = |code: &str| {
+            Ok(json!({
+                "allowed": false,
+                "step_up_required": false,
+                "digest_sha256": Value::Null,
+                "estimated_spend_cents": 0,
+                "denial_code": code,
+            }))
+        };
+
+        let Some(op) = self.pack.operation(name).filter(|op| !op.denied_by_default) else {
+            return deny("unavailable_tool");
+        };
+        if self.evaluator.effective().spec().contract != CustodyContract::Brokered {
+            return deny("contract_not_brokered");
+        }
+        if let Some(gate) = &self.kill_switch {
+            if gate.check_operation(op, now).is_err() {
+                return deny("kill_switch_active");
+            }
+        }
+        let args = match tool_args(op, resource, arguments) {
+            Ok(a) => a,
+            Err(McpError::InvalidRequest(_)) => return deny("invalid_params"),
+            Err(_) => return deny("resource_or_prefix_denied"),
+        };
+        let spend_cents = match crate::http_executor::validate_and_extract_spend(op, &args) {
+            Ok(s) => s,
+            Err(McpError::InvalidRequest(_)) => return deny("invalid_body"),
+            Err(_) => return deny("body_policy_denied"),
+        };
+        let spec = self.evaluator.effective().spec();
+        let Some(rule) = spec.rule(name) else {
+            return deny("operation_not_in_lease");
+        };
+        if rule.max_spend_cents.is_some() && op.spend_field.is_none() {
+            return deny("missing_spend_field");
+        }
+        if (rule.max_calls_per_window.is_some() || rule.max_spend_cents.is_some())
+            && self.quota_gate.is_none()
+        {
+            return deny("quota_gate_required");
+        }
+        let auth = match self.evaluator.check_policy(name, resource, now) {
+            Ok(decision) => decision,
+            Err(bulkhead_lease::LeaseError::BudgetExhausted) => return deny("budget_exhausted"),
+            Err(bulkhead_lease::LeaseError::Expired) => return deny("lease_expired"),
+            Err(bulkhead_lease::LeaseError::NotYetValid) => return deny("lease_not_yet_valid"),
+            Err(_) => return deny("lease_denied"),
+        };
+        if op.step_up || matches!(auth, AuthDecision::RequireStepUp { .. }) {
+            let bytes = canonical_json_bytes(&json!({
+                "lease_id": spec.lease_id,
+                "operation": name,
+                "resource": resource,
+                "policy_version": spec.policy_version,
+            }))
+            .map_err(|_| invalid_params())?;
+            let sha256_hex = match auth {
+                AuthDecision::RequireStepUp { digest_sha256 } => digest_sha256,
+                AuthDecision::Allow => audit::digest(&bytes),
+            };
+            return Ok(json!({
+                "allowed": false,
+                "step_up_required": true,
+                "digest_sha256": sha256_hex,
+                "estimated_spend_cents": spend_cents,
+                "denial_code": "step_up_required",
+            }));
+        }
+        Ok(json!({
+            "allowed": true,
+            "step_up_required": false,
+            "digest_sha256": Value::Null,
+            "estimated_spend_cents": spend_cents,
+            "denial_code": Value::Null,
+        }))
     }
 
     fn call(&mut self, params: &Value, now: DateTime<Utc>) -> Result<Value,McpError> {

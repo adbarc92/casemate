@@ -64,8 +64,8 @@ fn perf_oracle_hotpaths() {
     // 2. Vault v2 AEAD encrypt + decrypt (5,000 round-trips)
     let keyring = VaultKeyring::new([7u8; 32], vec![]).unwrap();
     let owner = SecretOwner {
-        tenant: "openbarclay",
-        vault: "eleuteria-prod",
+        tenant: "acme",
+        vault: "prod",
         name: "STRIPE_SECRET_KEY",
         version: 1,
     };
@@ -89,10 +89,10 @@ fn perf_oracle_hotpaths() {
         ApprovalPayload {
             domain: APPROVAL_DOMAIN_V1.into(),
             jti: "jti-perf-bench-000001".into(),
-            tenant: "openbarclay".into(),
-            vault: "eleuteria-prod".into(),
+            tenant: "acme".into(),
+            vault: "prod".into(),
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard".into(),
+            target: "cf-pages:web-app".into(),
             secret_names: names.clone(),
             payload_sha256: "a".repeat(64),
             max_spend_cents: 0,
@@ -103,10 +103,10 @@ fn perf_oracle_hotpaths() {
     )
     .unwrap();
     let expected = ExpectedApproval {
-        tenant: "openbarclay",
-        vault: "eleuteria-prod",
+        tenant: "acme",
+        vault: "prod",
         action: Action::SyncExecute,
-        target: "cf-pages:cutcard",
+        target: "cf-pages:web-app",
         secret_names: &names,
         payload_sha256: &"a".repeat(64),
         max_spend_cents: 0,
@@ -122,9 +122,9 @@ fn perf_oracle_hotpaths() {
     let store = SqliteStore::open_in_memory().unwrap();
     let event = NewAuditEvent {
         actor_id: "tok_bench".into(),
-        tenant: "openbarclay".into(),
+        tenant: "acme".into(),
         action: "sync_execute".into(),
-        target: "cf-pages:cutcard".into(),
+        target: "cf-pages:web-app".into(),
         secret_names: names,
         secret_fingerprints: vec!["fp_v1_0123456789abcdef".into()],
         jti: Some("jti-perf-0001".into()),

@@ -1,6 +1,6 @@
 ---
 form: bulkhead-lease
-owner: alex
+owner: maintainers
 status: active
 globs: ["crates/bulkhead-lease/**"]
 level: E2

@@ -259,10 +259,10 @@ mod tests {
         ApprovalPayload {
             domain: APPROVAL_DOMAIN_V1.into(),
             jti: "0123456789abcdef0123".into(),
-            tenant: "openbarclay".into(),
+            tenant: "acme".into(),
             vault: "prod".into(),
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard".into(),
+            target: "cf-pages:web-app".into(),
             secret_names: names(),
             payload_sha256: HASH.into(),
             max_spend_cents: 500,
@@ -287,10 +287,10 @@ mod tests {
 
     fn check(r: &ApproverVerifyingRing, seal: &ApprovalSeal, names: &[String]) -> Result<()> {
         let exp = ExpectedApproval {
-            tenant: "openbarclay",
+            tenant: "acme",
             vault: "prod",
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard",
+            target: "cf-pages:web-app",
             secret_names: names,
             payload_sha256: HASH,
             max_spend_cents: 500,
@@ -451,10 +451,10 @@ mod tests {
         let seal = sign_approval(&sk, payload(&sk)).unwrap();
         let n = names();
         let base = ExpectedApproval {
-            tenant: "openbarclay",
+            tenant: "acme",
             vault: "prod",
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard",
+            target: "cf-pages:web-app",
             secret_names: &n,
             payload_sha256: HASH,
             max_spend_cents: 500,
@@ -487,10 +487,10 @@ mod tests {
         let seal = sign_raw(&sk, p);
         let n = names();
         let exp = ExpectedApproval {
-            tenant: "openbarclay",
+            tenant: "acme",
             vault: "prod",
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard",
+            target: "cf-pages:web-app",
             secret_names: &n,
             payload_sha256: "",
             max_spend_cents: 0,

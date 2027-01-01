@@ -61,6 +61,26 @@ deny_capability_urls = true
 resource_template = "cf-worker:{account_id}/{script_name}"
 
 [[operations]]
+id = "cloudflare.workers.script.upload"
+method = "PUT"
+path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}"
+risk_class = "ExternalVisible"
+step_up = true
+denied_by_default = false
+allowed_params = ["account_id", "script_name", "body"]
+response_projection = [
+  "success",
+  "result.id",
+  "result.etag",
+  "result.modified_on",
+]
+deny_capability_urls = true
+body_encoding = "Multipart"
+resource_template = "cf-worker:{account_id}/{script_name}"
+allowed_body_fields = ["metadata", "worker"]
+required_body_fields = ["metadata", "worker"]
+
+[[operations]]
 id = "cloudflare.workers.secrets.put"
 method = "PUT"
 path_template = "/client/v4/accounts/{account_id}/workers/scripts/{script_name}/secrets"

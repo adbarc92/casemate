@@ -355,7 +355,7 @@ mod tests {
 
     fn owner() -> SecretOwner<'static> {
         SecretOwner {
-            tenant: "openbarclay",
+            tenant: "acme",
             vault: "prod",
             name: "STRIPE_SECRET_KEY",
             version: 1,
@@ -601,9 +601,9 @@ mod tests {
 
     #[test]
     fn destination_pin_hash_is_canonical() {
-        let a = vec!["fly:app".to_string(), "cf-pages:cutcard".to_string()];
+        let a = vec!["fly:app".to_string(), "cf-pages:web-app".to_string()];
         let b = vec![
-            "cf-pages:cutcard".to_string(),
+            "cf-pages:web-app".to_string(),
             "fly:app".to_string(),
             "fly:app".to_string(),
         ];
@@ -612,7 +612,7 @@ mod tests {
             destination_pin_hash(&a),
             destination_pin_hash(&["fly:app".to_string()])
         );
-        let sorted = vec!["cf-pages:cutcard".to_string(), "fly:app".to_string()];
+        let sorted = vec!["cf-pages:web-app".to_string(), "fly:app".to_string()];
         assert_eq!(destination_pin_hash(&a), canonical_sha256_hex(&sorted).unwrap());
         assert_eq!(
             destination_pin_hash(&[]),

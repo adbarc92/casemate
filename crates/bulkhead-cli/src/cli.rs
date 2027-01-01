@@ -382,6 +382,33 @@ pub enum LeaseCmd {
         #[arg(long)]
         owner_pubkey_b64: String,
     },
+    /// Sign a short-lived, single-use Ed25519 step-up approval for an ApprovalDigest SHA-256.
+    #[command(name = "approve-stepup", alias = "approve-step-up")]
+    ApproveStepUp {
+        /// Exact 64-character lowercase SHA-256 digest returned by MCP -32001 or tools/preflight.
+        #[arg(long)]
+        digest: String,
+        /// Path to the owner's Ed25519 private signing key (private ACL enforced).
+        #[arg(long)]
+        owner_key: PathBuf,
+        /// Output path for the signed step-up approval JSON.
+        #[arg(
+            long,
+            required_unless_present = "approval_dir",
+            conflicts_with = "approval_dir"
+        )]
+        out: Option<PathBuf>,
+        /// Approval directory watched by `bulkhead mcp serve --approval-dir` (writes `<digest>.approval.json`).
+        #[arg(long, required_unless_present = "out", conflicts_with = "out")]
+        approval_dir: Option<PathBuf>,
+        /// Approval lifetime in seconds (1..=3600).
+        #[arg(
+            long,
+            default_value_t = 300,
+            value_parser = clap::value_parser!(i64).range(1..=bulkhead_lease::MAX_STEP_UP_TTL_SECS)
+        )]
+        ttl_secs: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -437,6 +464,20 @@ pub enum McpCmd {
         /// Enforce durable SQLite quota & spend limits from --db even in --secret-env mode.
         #[arg(long)]
         enforce_quotas: bool,
+        /// Treat the vault secret as an OAuth2 refresh record JSON and auto-refresh/rotate tokens.
+        #[arg(long, requires = "secret")]
+        oauth2_refresh: bool,
+        /// Optional directory watched for owner-signed `<digest>.approval.json` step-up approvals.
+        #[arg(long)]
+        approval_dir: Option<PathBuf>,
+        /// Seconds to wait/poll `--approval-dir` for an interactive step-up approval (0..=300).
+        #[arg(
+            long,
+            requires = "approval_dir",
+            default_value_t = 0,
+            value_parser = clap::value_parser!(u64).range(0..=300)
+        )]
+        approval_timeout_secs: u64,
         /// Optional JSONL file to persist signed ActionReceipts.
         #[arg(long)]
         receipts_file: Option<PathBuf>,
@@ -486,6 +527,28 @@ pub enum ServiceCmd {
     UninstallScript {
         #[arg(long, default_value = "C:\\ProgramData\\Bulkhead")]
         data_dir: String,
+    },
+    /// Print a hardened owner-run Linux systemd unit & install (or --uninstall) script.
+    SystemdScript {
+        #[arg(long, default_value = "/usr/local/bin/bulkhead")]
+        bin_path: String,
+        #[arg(long, default_value = "/var/lib/bulkhead")]
+        data_dir: String,
+        #[arg(long, default_value = "bulkhead")]
+        user: String,
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Print a hardened owner-run macOS launchd LaunchDaemon install (or --uninstall) script.
+    LaunchdScript {
+        #[arg(long, default_value = "/usr/local/bin/bulkhead")]
+        bin_path: String,
+        #[arg(long, default_value = "/var/db/bulkhead")]
+        data_dir: String,
+        #[arg(long, default_value = "_bulkhead")]
+        user: String,
+        #[arg(long)]
+        uninstall: bool,
     },
 }
 

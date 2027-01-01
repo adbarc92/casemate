@@ -224,7 +224,7 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
             &bulkhead_core::TokenMeta {
                 token_id: minted.token_id.clone(),
                 role: Role::Admin,
-                tenant: "openbarclay".into(),
+                tenant: "acme".into(),
                 vault: "prod".into(),
                 allowed_actions: vec![],
                 allowed_targets: vec![],
@@ -239,7 +239,7 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
 
     // RT6: Vault v2 AAD cross-tenant / legacy v1 rejection
     let owner_a = SecretOwner {
-        tenant: "openbarclay",
+        tenant: "acme",
         vault: "prod",
         name: "STRIPE_KEY",
         version: 1,
@@ -327,11 +327,11 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
         ("STRIPE_SECRET_KEY", "sk_live_redteam_001"),
     ] {
         let body = json!({
-            "tenant": "openbarclay",
+            "tenant": "acme",
             "vault": "prod",
             "name": name,
             "value": val,
-            "allowed_targets": ["cf-pages:cutcard"]
+            "allowed_targets": ["cf-pages:web-app"]
         });
         let resp = app
             .clone()
@@ -351,7 +351,7 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
 
     // RT6b: Destination hijack (changing allowed_targets without resupplying value) MUST fail
     let hijack = json!({
-        "tenant": "openbarclay",
+        "tenant": "acme",
         "vault": "prod",
         "name": "STRIPE_SECRET_KEY",
         "allowed_targets": ["cf-pages:evilapp"]
@@ -400,10 +400,10 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
     secrets.insert("STRIPE_SECRET_KEY".into(), "STRIPE_SECRET_KEY".into());
     let manifest = SyncManifest {
         version: 1,
-        tenant: "openbarclay".into(),
+        tenant: "acme".into(),
         vault: "prod".into(),
         targets: vec![SyncTargetSpec {
-            target: "cf-pages:cutcard".into(),
+            target: "cf-pages:web-app".into(),
             environment: "production".into(),
             auth_secrets,
             secrets,
@@ -418,10 +418,10 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
         ApprovalPayload {
             domain: APPROVAL_DOMAIN_V1.into(),
             jti: "jti-forged-0000000001".into(),
-            tenant: "openbarclay".into(),
+            tenant: "acme".into(),
             vault: "prod".into(),
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard".into(),
+            target: "cf-pages:web-app".into(),
             secret_names: vec![
                 "CLOUDFLARE_ACCOUNT_ID".into(),
                 "CLOUDFLARE_API_TOKEN".into(),
@@ -463,10 +463,10 @@ async fn rt4_rt5_rt6_rt7_end_to_end_server_redteam() {
         ApprovalPayload {
             domain: APPROVAL_DOMAIN_V1.into(),
             jti: "jti-race-test-0000001".into(),
-            tenant: "openbarclay".into(),
+            tenant: "acme".into(),
             vault: "prod".into(),
             action: Action::SyncExecute,
-            target: "cf-pages:cutcard".into(),
+            target: "cf-pages:web-app".into(),
             secret_names: vec![
                 "CLOUDFLARE_ACCOUNT_ID".into(),
                 "CLOUDFLARE_API_TOKEN".into(),

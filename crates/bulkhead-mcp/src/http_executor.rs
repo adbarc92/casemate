@@ -1,27 +1,31 @@
 //! Synchronous pack execution against one owner-pinned HTTPS origin.
 
-use crate::{McpError, PackExecutor};
+use crate::{McpError, OAuth2CredentialManager, PackExecutor};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bulkhead_core::{
     parse_json_no_duplicates, CanonicalHost, CanonicalPath, HostPattern, SecretString,
 };
-use bulkhead_guard::{resolve_and_validate, EgressPolicy};
+use bulkhead_guard::{resolve_and_validate, EgressPolicy, Redactor};
 use bulkhead_packs::{
     is_forbidden_param_header, is_valid_email_for_domain, AuthPlacement, BodyEncoding,
     BodyPredicate, PackOperation,
 };
+use chrono::Utc;
 use reqwest::header::{
     HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE,
 };
 use reqwest::{Client, Method, Url};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct HttpPackExecutor {
     pub owner_bound_origin: String,
     pub auth_placement: AuthPlacement,
     pub credential: SecretString,
+    /// Optional vault-backed OAuth2 refresh manager (takes precedence over `credential`).
+    pub oauth2: Option<Arc<OAuth2CredentialManager>>,
     /// Offline E2E only. Requires a literal loopback address and an explicit port.
     pub loopback_override: Option<String>,
     pub timeout_secs: u64,
@@ -94,6 +98,23 @@ impl HttpPackExecutor {
             owner_bound_origin: owner_bound_origin.into(),
             auth_placement,
             credential,
+            oauth2: None,
+            loopback_override: None,
+            timeout_secs: 30,
+            max_response_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    pub fn with_oauth2(
+        owner_bound_origin: impl Into<String>,
+        auth_placement: AuthPlacement,
+        oauth2: Arc<OAuth2CredentialManager>,
+    ) -> Self {
+        Self {
+            owner_bound_origin: owner_bound_origin.into(),
+            auth_placement,
+            credential: SecretString::new(String::new()),
+            oauth2: Some(oauth2),
             loopback_override: None,
             timeout_secs: 30,
             max_response_bytes: 4 * 1024 * 1024,
@@ -129,18 +150,18 @@ impl HttpPackExecutor {
         Url::parse(origin).map_err(|_| invalid_origin())
     }
 
-    fn auth_header(&self) -> Result<(HeaderName, HeaderValue), McpError> {
+    fn auth_header(&self, cred: &SecretString) -> Result<(HeaderName, HeaderValue), McpError> {
         let invalid = || McpError::InvalidRequest("invalid authentication header".into());
         let (name, value) = match &self.auth_placement {
             AuthPlacement::BearerHeader => (
                 AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", self.credential.expose())),
+                HeaderValue::from_str(&format!("Bearer {}", cred.expose())),
             ),
             AuthPlacement::BasicAuth => (
                 AUTHORIZATION,
                 HeaderValue::from_str(&format!(
                     "Basic {}",
-                    STANDARD.encode(self.credential.as_bytes())
+                    STANDARD.encode(cred.as_bytes())
                 )),
             ),
             AuthPlacement::Header { name } => {
@@ -157,7 +178,7 @@ impl HttpPackExecutor {
                 ) {
                     return Err(invalid());
                 }
-                (name, HeaderValue::from_bytes(self.credential.as_bytes()))
+                (name, HeaderValue::from_bytes(cred.as_bytes()))
             }
         };
         let mut value = value.map_err(|_| invalid())?;
@@ -172,7 +193,12 @@ impl HttpPackExecutor {
         url: Url,
         args: &Value,
     ) -> Result<Value, McpError> {
-        let (name, value) = self.auth_header()?;
+        let refreshed_cred = match &self.oauth2 {
+            Some(mgr) => Some(mgr.access_token(Utc::now()).await?),
+            None => None,
+        };
+        let active_cred = refreshed_cred.as_ref().unwrap_or(&self.credential);
+        let (name, value) = self.auth_header(active_cred)?;
         let extra_headers = build_param_headers(op, args)?;
         let prepared_body = if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
             prepare_request_body(op, args)?
@@ -226,6 +252,10 @@ impl HttpPackExecutor {
                         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
                         .body(text);
                 }
+                EncodedBody::Multipart { boundary, bytes } => {
+                    let ct = format!("multipart/form-data; boundary={boundary}");
+                    request = request.header(CONTENT_TYPE, ct).body(bytes);
+                }
             }
         }
         let mut response = request.send().await.map_err(upstream_error)?;
@@ -248,8 +278,40 @@ impl HttpPackExecutor {
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse_json_no_duplicates(std::str::from_utf8(&bytes).map_err(upstream_error)?)
-            .map_err(upstream_error)
+        let mut parsed =
+            parse_json_no_duplicates(std::str::from_utf8(&bytes).map_err(upstream_error)?)
+                .map_err(upstream_error)?;
+        if let Some(mgr) = &self.oauth2 {
+            let secrets = mgr.redaction_secrets();
+            let refs: Vec<&SecretString> = secrets.iter().collect();
+            if !refs.is_empty() {
+                let redactor = Redactor::from_secrets(&refs);
+                redact_json_strings(&mut parsed, &redactor);
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+fn redact_json_strings(val: &mut Value, redactor: &Redactor) {
+    match val {
+        Value::String(s) => {
+            let (redacted, count) = redactor.redact_str(s);
+            if count > 0 {
+                *s = redacted;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item, redactor);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_strings(v, redactor);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -257,6 +319,7 @@ enum EncodedBody {
     Json(Value),
     FormUrlEncoded(String),
     RawText(String),
+    Multipart { boundary: String, bytes: Vec<u8> },
 }
 
 fn validate_path_segment_value(s: &str) -> Result<(), McpError> {
@@ -692,7 +755,191 @@ fn prepare_request_body(
             let s = val.as_str().ok_or_else(invalid_path)?;
             Ok(Some(EncodedBody::RawText(s.to_owned())))
         }
+        BodyEncoding::Multipart => {
+            let obj = val.as_object().ok_or_else(invalid_path)?;
+            let (boundary, bytes) = encode_multipart_body(obj)?;
+            Ok(Some(EncodedBody::Multipart { boundary, bytes }))
+        }
     }
+}
+
+const MAX_MULTIPART_PARTS: usize = 64;
+const MAX_MULTIPART_BYTES: usize = 1024 * 1024;
+
+fn is_safe_multipart_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_multipart_content_type(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) {
+        return false;
+    }
+    let main = s.split(';').next().unwrap_or("").trim();
+    let Some((ty, sub)) = main.split_once('/') else {
+        return false;
+    };
+    let valid_token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    };
+    if !valid_token(ty) || !valid_token(sub) {
+        return false;
+    }
+    for param in s.split(';').skip(1) {
+        let trimmed = param.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return false;
+        };
+        if !k.eq_ignore_ascii_case("charset")
+            || v.is_empty()
+            || !v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+fn encode_multipart_body(obj: &Map<String, Value>) -> Result<(String, Vec<u8>), McpError> {
+    if obj.is_empty() || obj.len() > MAX_MULTIPART_PARTS {
+        return Err(invalid_path());
+    }
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    let mut parts: Vec<MultipartPart> = Vec::with_capacity(keys.len());
+    let mut payload_total = 0usize;
+
+    for key in keys {
+        if !is_safe_multipart_name(key) {
+            return Err(invalid_path());
+        }
+        let val = &obj[key];
+        let part = match val {
+            Value::String(s) => MultipartPart {
+                name: key.clone(),
+                filename: None,
+                content_type: None,
+                body: s.as_bytes().to_vec(),
+            },
+            Value::Number(n) => MultipartPart {
+                name: key.clone(),
+                filename: None,
+                content_type: None,
+                body: n.to_string().into_bytes(),
+            },
+            Value::Bool(b) => MultipartPart {
+                name: key.clone(),
+                filename: None,
+                content_type: None,
+                body: b.to_string().into_bytes(),
+            },
+            Value::Object(m)
+                if m.contains_key("content")
+                    && m.keys()
+                        .all(|k| matches!(k.as_str(), "content" | "filename" | "content_type")) =>
+            {
+                let content = m
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid_path)?;
+                let filename = match m.get("filename") {
+                    Some(v) => {
+                        let f = v.as_str().ok_or_else(invalid_path)?;
+                        if !is_safe_multipart_name(f) {
+                            return Err(invalid_path());
+                        }
+                        Some(f.to_owned())
+                    }
+                    None => None,
+                };
+                let content_type = match m.get("content_type") {
+                    Some(v) => {
+                        let ct = v.as_str().ok_or_else(invalid_path)?;
+                        if !is_safe_multipart_content_type(ct) {
+                            return Err(invalid_path());
+                        }
+                        Some(ct.to_owned())
+                    }
+                    None => None,
+                };
+                MultipartPart {
+                    name: key.clone(),
+                    filename,
+                    content_type,
+                    body: content.as_bytes().to_vec(),
+                }
+            }
+            Value::Object(_) | Value::Array(_) => MultipartPart {
+                name: key.clone(),
+                filename: None,
+                content_type: Some("application/json".into()),
+                body: serde_json::to_vec(val).map_err(|_| invalid_path())?,
+            },
+            Value::Null => return Err(invalid_path()),
+        };
+        payload_total = payload_total.saturating_add(part.body.len());
+        if payload_total > MAX_MULTIPART_BYTES {
+            return Err(McpError::InvalidRequest("multipart body exceeds 1 MiB".into()));
+        }
+        parts.push(part);
+    }
+
+    let boundary = (0..4)
+        .map(|_| format!("----bulkhead-{}", uuid::Uuid::new_v4().simple()))
+        .find(|cand| {
+            let needle = cand.as_bytes();
+            parts
+                .iter()
+                .all(|p| !p.body.windows(needle.len()).any(|w| w == needle))
+        })
+        .ok_or_else(|| McpError::OperationDenied("multipart boundary generation failed".into()))?;
+
+    let mut out = Vec::with_capacity(payload_total + parts.len() * 160 + 64);
+    for p in &parts {
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        out.extend_from_slice(p.name.as_bytes());
+        out.push(b'"');
+        if let Some(fname) = &p.filename {
+            out.extend_from_slice(b"; filename=\"");
+            out.extend_from_slice(fname.as_bytes());
+            out.push(b'"');
+        }
+        out.extend_from_slice(b"\r\n");
+        if let Some(ct) = &p.content_type {
+            out.extend_from_slice(b"Content-Type: ");
+            out.extend_from_slice(ct.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&p.body);
+        out.extend_from_slice(b"\r\n");
+        if out.len() > MAX_MULTIPART_BYTES {
+            return Err(McpError::InvalidRequest("multipart body exceeds 1 MiB".into()));
+        }
+    }
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+    if out.len() > MAX_MULTIPART_BYTES {
+        return Err(McpError::InvalidRequest("multipart body exceeds 1 MiB".into()));
+    }
+    Ok((boundary, out))
 }
 
 impl PackExecutor for HttpPackExecutor {
@@ -833,14 +1080,14 @@ mod tests {
     fn credentials_use_sensitive_headers() {
         let mut exec = executor();
         exec.auth_placement = AuthPlacement::BasicAuth;
-        let (name, value) = exec.auth_header().unwrap();
+        let (name, value) = exec.auth_header(&exec.credential).unwrap();
         assert_eq!(name, AUTHORIZATION);
         assert_eq!(value, "Basic dGVzdDpvbmx5");
         assert!(value.is_sensitive());
         exec.auth_placement = AuthPlacement::Header {
             name: "X-API-Key".into(),
         };
-        let (name, value) = exec.auth_header().unwrap();
+        let (name, value) = exec.auth_header(&exec.credential).unwrap();
         assert_eq!(name, "x-api-key");
         assert_eq!(value, "test:only");
         assert!(value.is_sensitive());
@@ -1055,7 +1302,7 @@ param_prefixes = { key_name = "probe:" }
             reader.read_exact(&mut body_bytes).await.unwrap();
             let form = String::from_utf8(body_bytes).unwrap();
             assert!(form.contains("line_items%5B0%5D%5Bprice%5D=price_1"));
-            assert!(form.contains("metadata%5Bkiln_probe_id%5D=demo"));
+            assert!(form.contains("metadata%5Bproject_id%5D=demo"));
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"plink_1\"}")
@@ -1070,7 +1317,7 @@ param_prefixes = { key_name = "probe:" }
                     "idempotency_key": "idem-123",
                     "body": {
                         "line_items": [{"price": "price_1", "quantity": 1}],
-                        "metadata": {"kiln_probe_id": "demo"}
+                        "metadata": {"project_id": "demo"}
                     }
                 }),
             )

@@ -1,12 +1,12 @@
-# Bulkhead Capability Pack for Kiln Stage-1 Stripe Operations
+# Bulkhead Capability Pack — Stripe Checkout & Read-Only Telemetry
 # Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
-# Root Stripe key stays sealed in the broker; never enters Kiln config, receipts, or logs.
+# Root Stripe key stays sealed in the broker; never enters agent config, receipts, or logs.
 # Uses Bulkhead native FormUrlEncoded body encoding, Idempotency-Key header forwarding,
 # GET query parameters, body field allowlists, and pinned deactivation payloads.
 
-id = "stripe-stage1"
+id = "stripe-checkout"
 version = "2.0.0"
-trust_tier = "LocalCompiled"
+trust_tier = "AuditedRegistry"
 origin = "https://api.stripe.com"
 auth_placement = "BearerHeader"
 
@@ -86,7 +86,7 @@ response_projection = [
   "data[].payment_link",
   "data[].payment_intent",
   "data[].customer_details.email",
-  "data[].metadata.kiln_probe_id",
+  "data[].metadata.project_id",
   "has_more",
 ]
 deny_capability_urls = true

@@ -421,7 +421,7 @@ mod tests {
         assert!(CanonicalHost::parse("api.cloudflare.com:443").is_err());
 
         let pat = HostPattern::parse("*.pages.dev").unwrap();
-        assert!(pat.matches(&CanonicalHost::parse("cutcard.pages.dev").unwrap()));
+        assert!(pat.matches(&CanonicalHost::parse("web-app.pages.dev").unwrap()));
         assert!(!pat.matches(&CanonicalHost::parse("pages.dev").unwrap()));
         assert!(!pat.matches(&CanonicalHost::parse("evil-pages.dev").unwrap()));
         assert!(!pat.matches(&CanonicalHost::parse("pages.dev.attacker.com").unwrap()));
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn path_rejects_traversal_and_encodings() {
-        assert!(CanonicalPath::parse("/client/v4/accounts/abc/pages/projects/cutcard").is_ok());
+        assert!(CanonicalPath::parse("/client/v4/accounts/abc/pages/projects/web-app").is_ok());
         assert!(CanonicalPath::parse("/x/../graphql").is_err());
         assert!(CanonicalPath::parse("/./graphql").is_err());
         assert!(CanonicalPath::parse("/a\\b").is_err());
