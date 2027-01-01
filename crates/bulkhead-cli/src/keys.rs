@@ -492,32 +492,27 @@ fn random_base64() -> SecretString {
 fn same_destination(a: &Path, b: &Path) -> Result<bool> {
     let abs_a = std::path::absolute(a)?;
     let abs_b = std::path::absolute(b)?;
-    let canon = |p: &Path| -> Result<std::path::PathBuf> {
-        if p.exists() {
-            Ok(fs::canonicalize(p)?)
-        } else if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-            let dir = if parent.exists() {
-                fs::canonicalize(parent)?
-            } else {
-                parent.to_path_buf()
-            };
-            Ok(dir.join(name))
+    let split = |p: &Path| -> Result<(std::path::PathBuf, String)> {
+        let parent = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let canon_dir = if parent.exists() {
+            fs::canonicalize(parent)?
         } else {
-            Ok(p.to_path_buf())
-        }
+            parent.to_path_buf()
+        };
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok((canon_dir, name))
     };
-    let pa = canon(&abs_a)?;
-    let pb = canon(&abs_b)?;
-    #[cfg(windows)]
-    {
-        Ok(pa
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&pb.to_string_lossy()))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(pa == pb)
-    }
+    let (dir_a, name_a) = split(&abs_a)?;
+    let (dir_b, name_b) = split(&abs_b)?;
+    // Always treat case-folding collisions in the same directory as identical so
+    // case-insensitive volumes (Windows NTFS, macOS APFS, SMB/FAT) can never clobber a key.
+    Ok(dir_a == dir_b && name_a.eq_ignore_ascii_case(&name_b))
 }
 
 pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> Result<()> {
@@ -546,19 +541,54 @@ pub fn generate_signing_key(out: &Path, pub_out: Option<&Path>, force: bool) -> 
     let pubkey_b64 = STANDARD.encode(key.verifying_key().as_bytes());
     let key_id = key_id_for_verifying_key(&key.verifying_key());
 
+    // Stage both private and public key files before replacing either destination.
     let staged = stage(out, force)?;
-    publish(staged, out, secret_b64.as_bytes(), force)?;
-
-    if let Some(pub_path) = pub_out {
-        if force {
-            fs::write(pub_path, pubkey_b64.as_bytes())
-                .with_context(|| format!("cannot write {}", pub_path.display()))?;
-        } else {
-            let mut file = fs::File::create_new(pub_path)
-                .with_context(|| format!("cannot create {}", pub_path.display()))?;
-            file.write_all(pubkey_b64.as_bytes())?;
-            file.sync_all()?;
+    let staged_pub = match pub_out {
+        Some(pub_path) => {
+            let pub_dir = pub_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut tmp = NamedTempFile::new_in(pub_dir)
+                .with_context(|| format!("cannot stage public key in {}", pub_dir.display()))?;
+            tmp.write_all(pubkey_b64.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            Some((pub_path, tmp))
         }
+        None => None,
+    };
+
+    // Publish the public key first so a public-key write failure never destroys an existing
+    // private key; if private publication subsequently fails, roll back the public key.
+    let prev_pub = if let Some((pub_path, tmp)) = staged_pub {
+        let backup = if force && fs::symlink_metadata(pub_path).is_ok_and(|m| m.is_file()) {
+            Some(fs::read(pub_path).with_context(|| format!("cannot read {}", pub_path.display()))?)
+        } else {
+            None
+        };
+        if force {
+            tmp.persist(pub_path)
+        } else {
+            tmp.persist_noclobber(pub_path)
+        }
+        .with_context(|| format!("cannot publish {}", pub_path.display()))?;
+        Some((pub_path, backup))
+    } else {
+        None
+    };
+
+    if let Err(err) = publish(staged, out, secret_b64.as_bytes(), force) {
+        if let Some((pub_path, backup)) = prev_pub {
+            match backup {
+                Some(old_bytes) => {
+                    let _ = fs::write(pub_path, old_bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(pub_path);
+                }
+            }
+        }
+        return Err(err);
     }
 
     let mut payload = json!({

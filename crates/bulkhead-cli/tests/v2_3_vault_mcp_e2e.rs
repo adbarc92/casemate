@@ -609,8 +609,9 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
         "mcp serve MUST reject permissive daemon keyfile ACL"
     );
 
-    // 11. `key generate` MUST refuse identical --out and --pub-out paths (even with --force).
+    // 11. `key generate` MUST refuse identical or case-colliding --out and --pub-out paths (even with --force).
     let collide = root.join("keys/collide.ed25519");
+    let collide_upper = root.join("keys/COLLIDE.ED25519");
     let bad_gen = bin_clean(root)
         .args([
             "key",
@@ -618,21 +619,99 @@ fn vault_mcp_rejects_mismatched_origin_target_and_permissive_key_acls() {
             "--out",
             collide.to_str().unwrap(),
             "--pub-out",
-            collide.to_str().unwrap(),
+            collide_upper.to_str().unwrap(),
             "--force",
         ])
         .output()
         .unwrap();
     assert!(
         !bad_gen.status.success(),
-        "key generate MUST reject identical --out and --pub-out"
+        "key generate MUST reject case-colliding --out and --pub-out"
     );
     assert!(!collide.exists(), "colliding key generate must not create output");
 
-    // 12. `doctor` MUST fail when master.key has valid private ACL but malformed/empty content.
+    // 11b. Partial publication failure (e.g. read-only --pub-out) MUST preserve existing private key.
+    let preserve_priv = root.join("keys/preserve.ed25519");
+    let preserve_pub = root.join("keys/preserve.pub");
+    let _ = run_json({
+        let mut c = bin_clean(root);
+        c.args([
+            "key",
+            "generate",
+            "--out",
+            preserve_priv.to_str().unwrap(),
+            "--pub-out",
+            preserve_pub.to_str().unwrap(),
+        ]);
+        c
+    });
+    let orig_priv_bytes = fs::read(&preserve_priv).unwrap();
+    // Pointing --pub-out at a directory or read-only file must fail without overwriting the existing private key.
+    let pub_dir_conflict = root.join("keys/pub_is_a_dir");
+    fs::create_dir_all(&pub_dir_conflict).unwrap();
+    let partial_fail = bin_clean(root)
+        .args([
+            "key",
+            "generate",
+            "--out",
+            preserve_priv.to_str().unwrap(),
+            "--pub-out",
+            pub_dir_conflict.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(!partial_fail.status.success());
+    assert_eq!(
+        fs::read(&preserve_priv).unwrap(),
+        orig_priv_bytes,
+        "failed pub-out publication must preserve original private key"
+    );
+    #[cfg(windows)]
+    {
+        let mut ro_perms = fs::metadata(&preserve_pub).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&preserve_pub, ro_perms).unwrap();
+        let ro_fail = bin_clean(root)
+            .args([
+                "key",
+                "generate",
+                "--out",
+                preserve_priv.to_str().unwrap(),
+                "--pub-out",
+                preserve_pub.to_str().unwrap(),
+                "--force",
+            ])
+            .output()
+            .unwrap();
+        let mut rw_perms = fs::metadata(&preserve_pub).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_perms.set_readonly(false);
+        let _ = fs::set_permissions(&preserve_pub, rw_perms);
+        assert!(!ro_fail.status.success());
+        assert_eq!(
+            fs::read(&preserve_priv).unwrap(),
+            orig_priv_bytes,
+            "failed read-only pub-out publication must preserve original private key"
+        );
+    }
+
+    // 12a. `doctor` MUST fail when BULKHEAD_MASTER_KEY_B64 env override is malformed even if master.key is healthy.
+    let bad_env_doctor = bin_clean(root)
+        .env("BULKHEAD_MASTER_KEY_B64", "invalid-base64-override!!!")
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_env_doctor.status.success(),
+        "doctor MUST fail when BULKHEAD_MASTER_KEY_B64 env override is malformed"
+    );
+    let env_doc_json: Value = serde_json::from_slice(&bad_env_doctor.stdout).unwrap();
+    assert_eq!(env_doc_json["ok"], false);
+
+    // 12b. `doctor` MUST fail when master.key has valid private ACL but malformed/empty content.
     let master_path = root.join("keys/master.key");
     fs::write(&master_path, b"not-valid-base64!!!").unwrap();
-    // Preserve strict owner-only ACL by overwriting in place above; doctor must still reject malformed key material.
     let bad_doctor = bin_clean(root).args(["doctor"]).output().unwrap();
     assert!(
         !bad_doctor.status.success(),

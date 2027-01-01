@@ -582,6 +582,20 @@ pub fn doctor(opts: &Options, args: DoctorArgs) -> Result<()> {
             ),
         }
     }
+    // Also validate the effective runtime VaultKeyring (honoring BULKHEAD_MASTER_KEY_B64
+    // and BULKHEAD_MASTER_KEY_OLD_B64 env overrides) without decrypting any stored secret.
+    match keys::vault_keyring(opts) {
+        Ok(ring) => record(
+            "runtime_vault_keyring",
+            true,
+            json!({ "primary_key_id": ring.primary_key_id() }),
+        ),
+        Err(err) => record(
+            "runtime_vault_keyring",
+            false,
+            json!({ "error": err.to_string() }),
+        ),
+    }
     {
         let pepper_path = opts.keys_dir.join("token_pepper.key");
         let res = keys::read_private_key(&pepper_path)
