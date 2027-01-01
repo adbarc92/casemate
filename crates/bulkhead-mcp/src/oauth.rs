@@ -65,10 +65,26 @@ impl std::fmt::Debug for OAuth2TokenRecord {
 }
 
 fn validate_rfc8707_resource(raw: &str) -> Result<(), McpError> {
-    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(McpError::InvalidRequest(
-            "OAuth2 RFC 8707 resource must be a valid absolute URI without whitespace".into(),
+            "OAuth2 RFC 8707 resource must be a valid ASCII absolute URI without whitespace or backslashes".into(),
         ));
+    }
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'%'
+            && (i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit())
+        {
+            return Err(McpError::InvalidRequest(
+                "OAuth2 RFC 8707 resource contains malformed percent-encoding".into(),
+            ));
+        }
     }
     let parsed = Url::parse(raw).map_err(|_| {
         McpError::InvalidRequest("OAuth2 RFC 8707 resource must be a valid absolute URI".into())
@@ -456,6 +472,9 @@ mod tests {
             "https://user:pass@api.example.com",
             "ftp://api.example.com",
             "https://api.example.com/with space",
+            "https://api.example.com/%ZZ",
+            "https://api.example.com/%2",
+            "https://api.example.com\\evil",
         ] {
             let mut r = base.clone();
             r.resource = Some(bad.into());

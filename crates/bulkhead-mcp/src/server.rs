@@ -236,8 +236,10 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E,A> {
                 spend_cents,
                 now,
             };
-            if gate.check_available(&check_req).is_err() {
-                return deny("quota_exceeded");
+            match gate.check_available(&check_req) {
+                Ok(()) => {}
+                Err(McpError::QuotaExceeded(_)) => return deny("quota_exceeded"),
+                Err(_) => return deny("quota_check_failed"),
             }
         }
         if op.step_up || matches!(auth, AuthDecision::RequireStepUp { .. }) {
