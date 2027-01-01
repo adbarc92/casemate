@@ -1,0 +1,22 @@
+# Bulkhead Capability Pack for Kiln Multi-Tenant Edge Visitor Metrics (Read-Only)
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Strictly isolated from Cloudflare KV write credentials: authenticates only with the Worker's
+# read-only `METRICS_READ_TOKEN` against the Durable Object `/api/metrics/{probe_id}` endpoint.
+# Replace `origin` with your deployed `kiln-probes-router` Worker origin before live use.
+
+id = "worker-metrics-stage1"
+version = "1.0.0"
+trust_tier = "LocalCompiled"
+origin = "https://probes.example.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "kiln.metrics.read"
+method = "GET"
+path_template = "/api/metrics/{probe_id}"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["probe_id"]
+response_projection = ["qualifiedVisitors", "updatedAt"]
+deny_capability_urls = true

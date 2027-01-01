@@ -1,8 +1,8 @@
 {
   "repo": "bulkhead",
-  "roadmap": "docs/ARCHITECTURE-V2.md",
-  "built_from": "eb4db98",
-  "updated": "2026-12-24",
+  "roadmap": "docs/PHILOSOPHY-AND-DECISIONS.md",
+  "built_from": "44a5016",
+  "updated": "2027-01-01",
   "constraints": [
     {
       "id": "K1",
@@ -16,14 +16,14 @@
     },
     {
       "id": "K3",
-      "rule": "Keep Atlas v2 gates in shadow mode until the ledger proves clean runs and Alex promotes them.",
-      "learned_from": "docs/atlas/atlas.json"
+      "rule": "Zero raw credentials in agent config, logs, receipts, or transcripts; vault secret `allowed_targets` must stay owner-bound to pack origin.",
+      "learned_from": "docs/PHILOSOPHY-AND-DECISIONS.md"
     }
   ],
   "omitted": [
     {
       "item": "v1-and-v2.0-core",
-      "why": "Landed on feat/bulkhead-v1 (eb4db98, 204/204 tests green)."
+      "why": "Landed on main (eb4db98, 204/204 tests green)."
     }
   ],
   "nodes": [
@@ -52,8 +52,106 @@
       "size": "M"
     },
     {
+      "id": "B-v2-2-wire-and-receipts",
+      "title": "Bulkhead v2.2: declarative FormUrlEncoded/RawText, query_params, header_params, resource_template, param_prefixes, allowed_body_fields, pinned_body, full receipt replies, OS-locked ReceiptJournal::resume",
+      "kind": "task",
+      "status": "done",
+      "exec_class": "autonomous",
+      "source": "docs/PHILOSOPHY-AND-DECISIONS.md",
+      "deps": [
+        {
+          "on": "B-v2-1-hardening",
+          "hard": true,
+          "why": "Builds on v2.1 pack schema and HttpPackExecutor."
+        }
+      ],
+      "writes": [
+        "crates/bulkhead-packs/",
+        "crates/bulkhead-mcp/",
+        "crates/bulkhead-lease/",
+        "crates/bulkhead-cli/",
+        "packs/kiln-stage1/",
+        "docs/PHILOSOPHY-AND-DECISIONS.md",
+        "docs/STATUS.md"
+      ],
+      "done_when": "cargo test --workspace passes with 0 warnings; Kiln compiled-binary loopback E2E test passes end-to-end with live Ed25519 receipt verification and `bulkhead receipt verify --checkpoint`; Astra Stage-1 & Stage-2 reviews clean.",
+      "verify": "cargo test --workspace && node .atlas/atlas.mjs lint",
+      "undo": "cheap",
+      "size": "M"
+    },
+    {
+      "id": "B-v2-3-vault-backed-mcp",
+      "title": "Wire bulkhead mcp serve directly into write-only SQLite vault (--vault/--secret) + allowed_targets origin pin + signed kill-switch enforcement",
+      "kind": "task",
+      "status": "todo",
+      "exec_class": "autonomous",
+      "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
+      "deps": [
+        {
+          "on": "B-v2-2-wire-and-receipts",
+          "hard": true,
+          "why": "Completes true zero-secret-in-caller-env custody for MCP stdio sessions."
+        }
+      ],
+      "writes": [
+        "crates/bulkhead-cli/",
+        "crates/bulkhead-mcp/",
+        "crates/bulkhead-store/"
+      ],
+      "done_when": "bulkhead mcp serve loads credentials directly from bulkhead-store encrypted vault with origin pinned against secret allowed_targets, blocks calls when signed kill-switch is halted, and has offline E2E + adversarial tests proving zero raw secret in caller env.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings",
+      "undo": "cheap",
+      "size": "M"
+    },
+    {
+      "id": "B-v2-3-key-ergonomics",
+      "title": "Enforce keys.rs private-ACL checks in v2.rs and ship `bulkhead key generate`, `bulkhead key pubkey`, and `bulkhead doctor`",
+      "kind": "task",
+      "status": "todo",
+      "exec_class": "autonomous",
+      "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
+      "deps": [
+        {
+          "on": "B-v2-3-vault-backed-mcp",
+          "hard": false,
+          "why": "Both modify crates/bulkhead-cli/; order key ergonomics cleanly after vault-backed MCP wiring to avoid merge conflicts."
+        }
+      ],
+      "writes": [
+        "crates/bulkhead-cli/"
+      ],
+      "done_when": "`bulkhead key generate`, `bulkhead key pubkey`, and `bulkhead doctor` ship with unit/CLI tests and `v2.rs::load_signing_key` enforces restrictive keyfile ACLs.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings",
+      "undo": "cheap",
+      "size": "S"
+    },
+    {
+      "id": "B-v2-3-packs-and-atlas-block",
+      "title": "Ship Cloudflare deploy & Stripe webhook packs, test all packs/ TOMLs in cargo test, add bulkhead-mcp Atlas Form, and promote Atlas gates to block mode",
+      "kind": "task",
+      "status": "todo",
+      "exec_class": "autonomous",
+      "source": "docs/PHILOSOPHY-AND-DECISIONS.md#4-concrete-finishing-roadmap-v23--done-correctly",
+      "deps": [
+        {
+          "on": "B-v2-3-vault-backed-mcp",
+          "hard": true,
+          "why": "Promote Atlas gates to block mode once v2.3 MCP + vault invariants are covered."
+        }
+      ],
+      "writes": [
+        "packs/",
+        "crates/bulkhead-packs/",
+        "docs/atlas/"
+      ],
+      "done_when": "All packs/ TOMLs validate in cargo test, bulkhead-mcp Form + sabotage proof pass, Atlas parity reports E2/block with 0 warnings, and Astra cross-family review passes.",
+      "verify": "cargo test --workspace && node .atlas/atlas.mjs gates run --where ci --json > outcomes.json && node .atlas/atlas.mjs parity --outcomes outcomes.json && node --test docs/atlas/sabotage.test.mjs",
+      "undo": "cheap",
+      "size": "M"
+    },
+    {
       "id": "D-remote-publish",
-      "title": "Create GitHub remote (adbarc92/bulkhead), confirm visibility, and push main",
+      "title": "Decide directory promotion out of ARCHIVE/, create GitHub remote (adbarc92/bulkhead), confirm visibility, and push main",
       "kind": "decision",
       "status": "todo",
       "exec_class": "computer-only",
@@ -61,9 +159,9 @@
       "source": "docs/STATUS.md#open--owner-tier-2-actions",
       "deps": [
         {
-          "on": "B-v2-1-hardening",
+          "on": "B-v2-3-packs-and-atlas-block",
           "hard": false,
-          "why": "Prefer pushing after v2.1 hardening lands on local main."
+          "why": "Can be executed anytime once owner confirms visibility."
         }
       ],
       "writes": ["outside:github-repo-adbarc92-bulkhead"],
@@ -71,7 +169,7 @@
       "verify": "git remote -v && git ls-remote origin refs/heads/main",
       "undo": "wide",
       "size": "S",
-      "open": ["Should adbarc92/bulkhead launch public (Apache-2.0) or private first?"],
+      "open": ["Should adbarc92/bulkhead launch private first or public Apache-2.0? Move out of ARCHIVE/ to INFRA/ or AUTOMATION/?"],
       "decision_card": {
         "options": {
           "A": "Create private adbarc92/bulkhead first, push main",
@@ -83,7 +181,7 @@
     },
     {
       "id": "D-win-service-install",
-      "title": "Run generated NT SERVICE\\bulkhead installer script in elevated PowerShell",
+      "title": "Run generated NT SERVICE\\bulkhead installer script in elevated PowerShell, init vault, and issue Kiln leases",
       "kind": "gate",
       "status": "todo",
       "exec_class": "computer-only",
@@ -91,14 +189,14 @@
       "source": "docs/STATUS.md#open--owner-tier-2-actions",
       "deps": [
         {
-          "on": "B-v2-1-hardening",
+          "on": "B-v2-3-vault-backed-mcp",
           "hard": true,
-          "why": "Uses the hardened offline-verified service install-script scaffold."
+          "why": "Uses vault-backed mcp serve so zero raw keys ever enter Kiln env."
         }
       ],
       "writes": ["outside:windows-nt-service-bulkhead"],
-      "done_when": "NT SERVICE\\bulkhead is installed with locked-down ACLs and `bulkhead service status` confirms service custody.",
-      "verify": "sc.exe query bulkhead && bulkhead service status",
+      "done_when": "NT SERVICE\\bulkhead (or sealed local vault) holds live Stripe/Cloudflare/Metrics keys and Kiln Stage-1 leases are issued.",
+      "verify": "bulkhead service status && bulkhead doctor",
       "undo": "wide",
       "size": "S"
     }

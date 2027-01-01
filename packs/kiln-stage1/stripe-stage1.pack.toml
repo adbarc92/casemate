@@ -1,0 +1,165 @@
+# Bulkhead Capability Pack for Kiln Stage-1 Stripe Operations
+# Matches bulkhead-packs::CapabilityPack (serde deny_unknown_fields).
+# Root Stripe key stays sealed in the broker; never enters Kiln config, receipts, or logs.
+# Uses Bulkhead native FormUrlEncoded body encoding, Idempotency-Key header forwarding,
+# GET query parameters, body field allowlists, and pinned deactivation payloads.
+
+id = "stripe-stage1"
+version = "2.0.0"
+trust_tier = "LocalCompiled"
+origin = "https://api.stripe.com"
+auth_placement = "BearerHeader"
+
+[[operations]]
+id = "stripe.products.create"
+method = "POST"
+path_template = "/v1/products"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["body", "idempotency_key"]
+response_projection = ["id", "name", "active", "livemode"]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["name", "statement_descriptor", "metadata"]
+
+[[operations]]
+id = "stripe.prices.create"
+method = "POST"
+path_template = "/v1/prices"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["body", "idempotency_key"]
+response_projection = ["id", "product", "unit_amount", "currency", "active", "livemode"]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["product", "unit_amount", "currency", "metadata"]
+
+[[operations]]
+id = "stripe.payment_links.create"
+method = "POST"
+path_template = "/v1/payment_links"
+risk_class = "ExternalVisible"
+step_up = false
+denied_by_default = false
+allowed_params = ["body", "idempotency_key"]
+response_projection = ["id", "url", "active", "livemode"]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+header_params = { idempotency_key = "Idempotency-Key" }
+allowed_body_fields = ["line_items", "after_completion", "custom_fields", "metadata"]
+
+[[operations]]
+id = "stripe.payment_links.deactivate"
+method = "POST"
+path_template = "/v1/payment_links/{payment_link_id}"
+risk_class = "Mutating"
+step_up = false
+denied_by_default = false
+allowed_params = ["payment_link_id", "body"]
+response_projection = ["id", "active", "livemode"]
+deny_capability_urls = true
+body_encoding = "FormUrlEncoded"
+allowed_body_fields = ["active"]
+pinned_body = { active = false }
+
+[[operations]]
+id = "stripe.checkout_sessions.list"
+method = "GET"
+path_template = "/v1/checkout/sessions"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["limit", "starting_after", "payment_link", "status"]
+query_params = ["limit", "starting_after", "payment_link", "status"]
+response_projection = [
+  "data[].id",
+  "data[].payment_status",
+  "data[].status",
+  "data[].amount_total",
+  "data[].currency",
+  "data[].created",
+  "data[].livemode",
+  "data[].payment_link",
+  "data[].payment_intent",
+  "data[].customer_details.email",
+  "data[].metadata.kiln_probe_id",
+  "has_more",
+]
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.refunds.list"
+method = "GET"
+path_template = "/v1/refunds"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["limit", "starting_after", "payment_intent"]
+query_params = ["limit", "starting_after", "payment_intent"]
+response_projection = [
+  "data[].id",
+  "data[].payment_intent",
+  "data[].amount",
+  "data[].currency",
+  "data[].status",
+  "has_more",
+]
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.disputes.list"
+method = "GET"
+path_template = "/v1/disputes"
+risk_class = "ReadOnly"
+step_up = false
+denied_by_default = false
+allowed_params = ["limit", "starting_after", "payment_intent"]
+query_params = ["limit", "starting_after", "payment_intent"]
+response_projection = [
+  "data[].id",
+  "data[].payment_intent",
+  "data[].amount",
+  "data[].currency",
+  "data[].status",
+  "has_more",
+]
+deny_capability_urls = true
+
+# Explicitly denied fund-movement and credential-minting operations (defense in depth).
+
+[[operations]]
+id = "stripe.payouts.create"
+method = "POST"
+path_template = "/v1/payouts"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.transfers.create"
+method = "POST"
+path_template = "/v1/transfers"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
+
+[[operations]]
+id = "stripe.refunds.create"
+method = "POST"
+path_template = "/v1/refunds"
+risk_class = "Destructive"
+step_up = true
+denied_by_default = true
+allowed_params = []
+response_projection = []
+deny_capability_urls = true
