@@ -370,9 +370,18 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
 
             let mut all_extracted = path_level_params.clone();
             all_extracted.extend(extract_params(op_obj.parameters.as_deref()));
-            let mut params: Vec<String> = Vec::with_capacity(all_extracted.len());
-            let mut query_params: Vec<String> = Vec::new();
+            let mut params_set: BTreeSet<String> = BTreeSet::new();
+            let mut path_param_set: BTreeSet<String> = BTreeSet::new();
+            let mut query_param_set: BTreeSet<String> = BTreeSet::new();
             let mut header_params: BTreeMap<String, String> = BTreeMap::new();
+            // Seed path parameter names directly from `{param}` segments in the path template.
+            for seg in path_template.split('/') {
+                if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    if !name.is_empty() {
+                        path_param_set.insert(name.to_owned());
+                    }
+                }
+            }
             for (pname, loc) in all_extracted {
                 if pname.is_empty()
                     || pname.contains('*')
@@ -382,10 +391,13 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
                 }
                 match loc.as_deref() {
                     Some("query") if pname != "body" => {
-                        if !query_params.contains(&pname) && !header_params.contains_key(&pname) {
-                            query_params.push(pname.clone());
+                        if header_params.contains_key(&pname) || path_param_set.contains(&pname) {
+                            return Err(PackError::InvalidOpenApi(
+                                "ambiguous OpenAPI parameter name declared in multiple locations",
+                            ));
                         }
-                        params.push(pname);
+                        query_param_set.insert(pname.clone());
+                        params_set.insert(pname);
                     }
                     Some("header")
                         if pname != "body"
@@ -394,23 +406,33 @@ pub fn compile_openapi_json(pack_id: &str, openapi_json: &str) -> Result<Capabil
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                             && !crate::is_forbidden_param_header(&pname) =>
                     {
-                        if !query_params.contains(&pname) {
-                            header_params.insert(pname.clone(), pname.clone());
+                        if query_param_set.contains(&pname) || path_param_set.contains(&pname) {
+                            return Err(PackError::InvalidOpenApi(
+                                "ambiguous OpenAPI parameter name declared in multiple locations",
+                            ));
                         }
-                        params.push(pname);
+                        header_params.insert(pname.clone(), pname.clone());
+                        params_set.insert(pname);
                     }
                     Some("header") => {
                         // Drop forbidden/non-token OpenAPI header parameters fail-closed.
                     }
+                    Some("path") => {
+                        if query_param_set.contains(&pname) || header_params.contains_key(&pname) {
+                            return Err(PackError::InvalidOpenApi(
+                                "ambiguous OpenAPI parameter name declared in multiple locations",
+                            ));
+                        }
+                        path_param_set.insert(pname.clone());
+                        params_set.insert(pname);
+                    }
                     _ => {
-                        params.push(pname);
+                        params_set.insert(pname);
                     }
                 }
             }
-            params.sort_unstable();
-            params.dedup();
-            query_params.sort_unstable();
-            query_params.dedup();
+            let params: Vec<String> = params_set.into_iter().collect();
+            let query_params: Vec<String> = query_param_set.into_iter().collect();
 
             let is_mint = path_is_mint || mint.is_match(op_id.as_bytes());
 

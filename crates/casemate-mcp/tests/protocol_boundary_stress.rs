@@ -855,6 +855,26 @@ fn pinned_command_blocks_attached_bundled_eval_flags_and_allows_python_uppercase
         );
     }
 
-    // Legitimate `python -E script.py` (ignore PYTHON* env vars) must NOT be false-blocked.
-    validate_pinned_command(&make("python3", &["-E", "script.py"])).unwrap();
+    // Legitimate interpreter options and script arguments must NOT be false-blocked.
+    for (exe, args) in [
+        ("python3", &["-E", "script.py"][..]),
+        ("python3", &["-Wonce", "script.py"][..]),
+        ("python3", &["-W", "once", "script.py"][..]),
+        ("python3", &["script.py", "-config", "-c"][..]),
+        ("node", &["app.js", "--eval", "-e"][..]),
+        ("perl", &["-I/usr/local/lib/ext", "script.pl"][..]),
+    ] {
+        validate_pinned_command(&make(exe, args))
+            .unwrap_or_else(|e| panic!("unexpected block for {exe} {args:?}: {e}"));
+    }
+
+    // Eval flag AFTER an option taking an operand MUST still be blocked.
+    assert!(matches!(
+        validate_pinned_command(&make("python3", &["-W", "once", "-c", "print(1)"])),
+        Err(McpError::InterpreterBlocked(_))
+    ));
+    assert!(matches!(
+        validate_pinned_command(&make("deno", &["eval", "console.log(1)"])),
+        Err(McpError::InterpreterBlocked(_))
+    ));
 }

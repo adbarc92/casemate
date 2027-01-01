@@ -5,8 +5,8 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use casemate_core::{
-    parse_json_no_duplicates, validate_slug, Action, CasemateError, CanonicalHost, NewAuditEvent,
-    SecretBytes, SecretName, SecretString, StoredSecretRecord,
+    canonical_sha256_hex, parse_json_no_duplicates, validate_slug, Action, CasemateError,
+    CanonicalHost, NewAuditEvent, SecretBytes, SecretName, SecretString, StoredSecretRecord,
 };
 use casemate_crypto::{
     check_action_allowed, destination_pin_hash, KillSwitchVerifier, SecretOwner, TokenPepperRing,
@@ -309,11 +309,32 @@ impl FileDirStepUpApprover {
     }
 
     fn try_consume_once(&self, digest: &ApprovalDigest, now: DateTime<Utc>) -> Result<bool, LeaseError> {
-        struct ClaimCleanup(PathBuf);
+        struct ClaimCleanup {
+            claimed: PathBuf,
+            original: PathBuf,
+            restore_on_drop: bool,
+        }
         impl Drop for ClaimCleanup {
             fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
+                if self.restore_on_drop {
+                    // Only restore if no newer approval was written to the original path.
+                    if !self.original.exists() {
+                        let _ = fs::rename(&self.claimed, &self.original);
+                    } else {
+                        let _ = fs::remove_file(&self.claimed);
+                    }
+                    return;
+                }
+                let _ = fs::remove_file(&self.claimed);
             }
+        }
+        fn is_transient_io_err(e: &io::Error) -> bool {
+            matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::PermissionDenied
+            ) || matches!(e.raw_os_error(), Some(32 | 33))
         }
 
         if !is_valid_sha256_hex(&digest.sha256_hex) {
@@ -340,24 +361,38 @@ impl FileDirStepUpApprover {
         if fs::rename(&path, &claimed).is_err() {
             return Ok(false);
         }
-        let _cleanup = ClaimCleanup(claimed.clone());
-
-        let Ok(file) = fs::File::open(&claimed) else {
-            return Ok(false);
+        let mut cleanup = ClaimCleanup {
+            claimed: claimed.clone(),
+            original: path,
+            restore_on_drop: false,
         };
-        let Ok(fmeta) = file.metadata() else {
-            return Ok(false);
+
+        let file = match fs::File::open(&claimed) {
+            Ok(f) => f,
+            Err(e) => {
+                cleanup.restore_on_drop = is_transient_io_err(&e);
+                return Ok(false);
+            }
+        };
+        let fmeta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                cleanup.restore_on_drop = is_transient_io_err(&e);
+                return Ok(false);
+            }
         };
         if !fmeta.is_file() || is_reparse_point(&fmeta) || fmeta.len() > MAX_STEP_UP_FILE_BYTES {
             return Ok(false);
         }
         let mut buf = Vec::with_capacity(fmeta.len() as usize);
-        if file
-            .take(MAX_STEP_UP_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-            || buf.len() as u64 > MAX_STEP_UP_FILE_BYTES
-        {
+        match file.take(MAX_STEP_UP_FILE_BYTES + 1).read_to_end(&mut buf) {
+            Ok(_) => {}
+            Err(e) => {
+                cleanup.restore_on_drop = is_transient_io_err(&e);
+                return Ok(false);
+            }
+        }
+        if buf.len() as u64 > MAX_STEP_UP_FILE_BYTES {
             return Ok(false);
         }
         let Ok(text) = std::str::from_utf8(&buf) else {
@@ -841,8 +876,16 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                             Ok(Some(reloaded))
                         });
 
+                        // Scope the OAuth2 refresh lock per (tenant, vault, secret_name) so
+                        // independent credentials never serialize behind each other, and align
+                        // the lock wait budget (25s) above the 20s upstream refresh timeout.
+                        let cred_tag = canonical_sha256_hex(&json!([
+                            &rec.meta.tenant,
+                            &rec.meta.vault,
+                            &rec.meta.name
+                        ]))?;
                         let mut lock_os = opts.db.as_os_str().to_owned();
-                        lock_os.push(".oauth2.lock");
+                        lock_os.push(format!(".oauth2.{}.lock", &cred_tag[..16]));
                         let oauth_lock_path = PathBuf::from(lock_os);
                         let lock_fn: OAuth2LockFn = Box::new(move || {
                             let file = fs::OpenOptions::new()
@@ -857,7 +900,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                                     )
                                 })?;
                             let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_secs(10);
+                                std::time::Instant::now() + std::time::Duration::from_secs(25);
                             loop {
                                 match file.try_lock() {
                                     Ok(()) => return Ok(Box::new(file) as OAuth2LockGuard),

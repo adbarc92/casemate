@@ -265,4 +265,26 @@ fn capability_url_se_boundary_gcs_cloudfront_and_projection_tree_validation() {
 
     let dup_openapi = r#"{"openapi":"3.0.3","servers":[{"url":"https://api.q.example"}],"paths":{"/a":{"get":{"responses":{"200":{}}}},"/a":{"get":{"responses":{"200":{}}}}}}"#;
     assert!(compile_openapi_json("dup", dup_openapi).is_err());
+
+    // Ambiguous OpenAPI parameter names declared in multiple locations must fail closed.
+    let ambig_openapi = json!({
+        "openapi": "3.0.3",
+        "servers": [{"url": "https://api.query.example"}],
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "items.ambig",
+                    "parameters": [
+                        {"name": "version", "in": "query"},
+                        {"name": "version", "in": "header"}
+                    ],
+                    "responses": {"200": {}}
+                }
+            }
+        }
+    });
+    assert!(matches!(
+        compile_openapi_json("ambig", &ambig_openapi.to_string()),
+        Err(PackError::InvalidOpenApi(_))
+    ));
 }

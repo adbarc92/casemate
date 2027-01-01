@@ -74,44 +74,128 @@ fn classify_interpreter(exe_name: &str) -> Option<InterpreterKind> {
     None
 }
 
-fn is_blocked_interpreter_arg(kind: InterpreterKind, arg: &str) -> bool {
-    match kind {
-        InterpreterKind::Python => {
-            if arg == "-c" || arg.starts_with("-c") {
-                return true;
-            }
-            // Bundled short flags like `-Ic` or `-uc` (case-sensitive: `-E` is NOT eval).
-            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
-                return arg[1..].contains('c');
-            }
-            false
+fn validate_interpreter_args(
+    kind: InterpreterKind,
+    exe_name: &str,
+    args: &[String],
+) -> Result<(), McpError> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
         }
-        InterpreterKind::JsRuntime => {
-            arg == "-e"
-                || arg.starts_with("-e")
-                || arg == "--eval"
-                || arg.starts_with("--eval=")
-                || arg == "-p"
-                || arg.starts_with("-p")
-                || arg == "--print"
-                || arg.starts_with("--print=")
-                || arg == "-r"
-                || arg == "--require"
-                || arg.starts_with("--require=")
-                || arg == "--import"
-                || arg.starts_with("--import=")
-                || arg == "eval"
-        }
-        InterpreterKind::PerlOrRuby => {
-            if arg == "-e" || arg.starts_with("-e") || arg == "-E" || arg.starts_with("-E") {
-                return true;
+        match kind {
+            InterpreterKind::Python => {
+                // First positional argument selects the script file; subsequent args belong
+                // to the script itself (e.g. `python3 script.py -config`), not the interpreter.
+                if !arg.starts_with('-') || arg == "-" {
+                    break;
+                }
+                if arg.starts_with("--") {
+                    if arg == "--check-hash-based-pycs" {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let chars: Vec<char> = arg[1..].chars().collect();
+                let mut skip_next = false;
+                for (pos, ch) in chars.iter().enumerate() {
+                    match ch {
+                        'c' => {
+                            return Err(McpError::InterpreterBlocked(format!("{exe_name} {arg}")));
+                        }
+                        // `-m <module>` terminates Python's own option list after the module name.
+                        'm' => {
+                            return Ok(());
+                        }
+                        // Options consuming the rest of the token (e.g. `-Wonce`, `-Xutf8`)
+                        // or the next argv element (`-W once`).
+                        'W' | 'X' | 'Q' => {
+                            if pos + 1 == chars.len() {
+                                skip_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if skip_next { 2 } else { 1 };
             }
-            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
-                return arg[1..].contains(['e', 'E']);
+            InterpreterKind::JsRuntime => {
+                if arg == "eval" {
+                    return Err(McpError::InterpreterBlocked(format!("{exe_name} {arg}")));
+                }
+                if !arg.starts_with('-') || arg == "-" {
+                    break;
+                }
+                if arg == "-e"
+                    || arg.starts_with("-e")
+                    || arg == "--eval"
+                    || arg.starts_with("--eval=")
+                    || arg == "-p"
+                    || arg.starts_with("-p")
+                    || arg == "--print"
+                    || arg.starts_with("--print=")
+                    || arg == "-r"
+                    || arg.starts_with("-r")
+                    || arg == "--require"
+                    || arg.starts_with("--require=")
+                    || arg == "--import"
+                    || arg.starts_with("--import=")
+                    || arg == "--loader"
+                    || arg.starts_with("--loader=")
+                {
+                    return Err(McpError::InterpreterBlocked(format!("{exe_name} {arg}")));
+                }
+                // Known JS runtime options that take a separate value operand when `=` is absent.
+                let takes_next = matches!(
+                    arg,
+                    "-C"
+                        | "--conditions"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--config"
+                        | "-c"
+                        | "--tsconfig"
+                        | "--cwd"
+                        | "--import-map"
+                        | "--max-old-space-size"
+                );
+                i += if takes_next { 2 } else { 1 };
             }
-            false
+            InterpreterKind::PerlOrRuby => {
+                if !arg.starts_with('-') || arg == "-" {
+                    break;
+                }
+                if arg.starts_with("--") {
+                    i += 1;
+                    continue;
+                }
+                let chars: Vec<char> = arg[1..].chars().collect();
+                let mut skip_next = false;
+                for (pos, ch) in chars.iter().enumerate() {
+                    match ch {
+                        'e' | 'E' => {
+                            return Err(McpError::InterpreterBlocked(format!("{exe_name} {arg}")));
+                        }
+                        // Options taking attached or next-arg operand (e.g. `-I/path/with/e`).
+                        'I' | 'M' | 'm' | 'F' | 'i' | 'x' | 'C' | 'r' => {
+                            if pos + 1 == chars.len() {
+                                skip_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if skip_next { 2 } else { 1 };
+            }
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,14 +233,7 @@ pub fn validate_pinned_command(spec: &PinnedCommandSpec) -> Result<(), McpError>
         return Err(McpError::InterpreterBlocked(exe_name));
     }
     if let Some(kind) = classify_interpreter(&exe_name) {
-        for arg in &spec.args {
-            if arg == "--" {
-                break;
-            }
-            if is_blocked_interpreter_arg(kind, arg) {
-                return Err(McpError::InterpreterBlocked(format!("{exe_name} {arg}")));
-            }
-        }
+        validate_interpreter_args(kind, &exe_name, &spec.args)?;
     }
     Ok(())
 }
