@@ -73,6 +73,8 @@ impl LeaseSpec {
 
 #[derive(Debug, Error)]
 pub enum LeaseError {
+    #[error("invalid canary key, lease ID or prefix")]
+    InvalidCanary,
     #[error("invalid lease: {0}")]
     InvalidLease(&'static str),
     #[error("invalid signing key or signature")]

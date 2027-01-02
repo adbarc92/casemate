@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod canary;
 mod cli;
 mod commands;
 mod keys;
@@ -51,6 +52,10 @@ async fn main() -> Result<()> {
         // to pipe. Never copy it into a diagnostic.
         if error.use_stderr() && std::env::args_os().any(|arg| arg == "secret") {
             eprintln!("Invalid secret command. Use 'casemate secret --help'. Supply values only via stdin or the hidden prompt.");
+            std::process::exit(2);
+        }
+        if error.use_stderr() && std::env::args_os().any(|arg| arg == "canary") {
+            eprintln!("Invalid canary command. Use 'casemate canary --help'. Supply verification input via stdin.");
             std::process::exit(2);
         }
         error.exit()

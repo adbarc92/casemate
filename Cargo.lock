@@ -292,6 +292,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -353,12 +354,15 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "hex",
+ "hmac",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "thiserror",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

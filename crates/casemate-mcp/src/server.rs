@@ -1,9 +1,10 @@
+pub use crate::canary::{inspect_canaries, CanaryGuard, InMemoryCanaryGuard};
 use crate::{audit, McpError};
 use casemate_core::{canonical_json_bytes, parse_json_no_duplicates};
 use casemate_guard::Redactor;
 use casemate_lease::{
     ActionDecision, ApprovalDigest, ApprovalVerifier, AuthDecision, CallWindowQuota,
-    CustodyContract, LeaseEvaluator, ReceiptJournal,
+    CustodyContract, FlowLabel, LeaseEvaluator, ReceiptJournal,
 };
 use casemate_packs::{project_response_json, CapabilityPack, PackError, PackOperation};
 use chrono::{DateTime, Utc};
@@ -53,6 +54,7 @@ pub struct McpServer<E: PackExecutor, A: ApprovalVerifier> {
     pub redactor: Option<Redactor>,
     pub kill_switch: Option<Box<dyn KillSwitchGate>>,
     pub quota_gate: Option<Box<dyn QuotaGate>>,
+    pub canary_guard: Option<Box<dyn CanaryGuard>>,
 }
 
 fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
@@ -185,6 +187,8 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E, A> {
                 rpc_error(id,-32003,"Kill switch active"),
             Err(McpError::QuotaExceeded(_)) =>
                 rpc_error(id,-32004,"Quota or spend limit exceeded"),
+            Err(McpError::CanaryRevoked) =>
+                rpc_error(id,-32005,"Canary token tripped; lease revoked"),
             Err(_) => rpc_error(id,-32000,"Operation denied"),
         };
         Some(reply.to_string())
@@ -208,13 +212,6 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E, A> {
     }
 
     fn preflight(&self, params: &Value, now: DateTime<Utc>) -> Result<Value, McpError> {
-        let name = params["name"].as_str().ok_or_else(invalid_params)?;
-        let arguments = &params["arguments"];
-        let resource = arguments["resource"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(invalid_params)?;
-
         let deny = |code: &str| {
             Ok(json!({
                 "allowed": false,
@@ -224,6 +221,19 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E, A> {
                 "denial_code": code,
             }))
         };
+
+        if let Some(guard) = &self.canary_guard {
+            let lease_id = &self.evaluator.effective().spec().lease_id;
+            if guard.check_revoked(lease_id).unwrap_or(true) {
+                return deny("canary_revoked");
+            }
+        }
+        let name = params["name"].as_str().ok_or_else(invalid_params)?;
+        let arguments = &params["arguments"];
+        let resource = arguments["resource"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid_params)?;
 
         let Some(op) = self.pack.operation(name).filter(|op| !op.denied_by_default) else {
             return deny("unavailable_tool");
@@ -312,11 +322,35 @@ impl<E: PackExecutor, A: ApprovalVerifier> McpServer<E, A> {
     }
 
     fn call(&mut self, params: &Value, now: DateTime<Utc>) -> Result<Value,McpError> {
-        let name = params["name"].as_str().ok_or_else(invalid_params)?;
+        let name = params["name"].as_str();
         let arguments = &params["arguments"];
-        let resource = arguments["resource"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid_params)?;
+        let resource = arguments["resource"].as_str().filter(|s| !s.is_empty());
         let request = canonical_json_bytes(params).map_err(|_|invalid_params())?;
-        let mut entry = audit::entry(&self.evaluator,name,resource,audit::digest(&request));
+        let mut entry = audit::entry(
+            &self.evaluator,
+            name.unwrap_or_default(),
+            resource.unwrap_or_default(),
+            audit::digest(&request),
+        );
+        // Inspect the entire envelope before validation, including unknown tool names.
+        if let Some(guard) = &self.canary_guard {
+            let inspection = match guard.check_revoked(&entry.lease_id) {
+                Ok(false) => guard.inspect_and_revoke(&entry.lease_id, params, now),
+                _ => Err(McpError::CanaryRevoked),
+            };
+            if !matches!(&inspection, Ok(hits) if hits.is_empty()) {
+                if inspection.is_ok() {
+                    entry.outcome = "canary_tripped".into();
+                    entry.flow_labels.push(FlowLabel::Untrusted("canary_stray_in".into()));
+                } else {
+                    entry.outcome = "canary_revoked".into();
+                }
+                self.journal.append(entry);
+                return Err(McpError::CanaryRevoked);
+            }
+        }
+        let name = name.ok_or_else(invalid_params)?;
+        let resource = resource.ok_or_else(invalid_params)?;
         let (decision,projected) = match self.execute(name,resource,arguments,now) {
             Ok(value) => value,
             Err(err) => {

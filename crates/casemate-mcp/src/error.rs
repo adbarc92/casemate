@@ -24,6 +24,8 @@ pub enum McpError {
     KillSwitchActive,
     #[error("quota or spend limit exceeded: {0}")]
     QuotaExceeded(String),
+    #[error("Canary token tripped; lease revoked")]
+    CanaryRevoked,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 }

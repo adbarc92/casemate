@@ -1,9 +1,12 @@
+#![forbid(unsafe_code)]
+
 //! Broker storage for encrypted records, replay protection, and value-free audit events.
 
 mod audit;
 mod sqlite;
 
 pub use audit::AuditVerificationReport;
+pub use casemate_core::CasemateError as StoreError;
 pub use sqlite::{LeaseQuotaClaim, LeaseQuotaUsage, SqliteStore};
 
 use casemate_core::{

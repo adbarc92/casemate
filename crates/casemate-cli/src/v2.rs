@@ -737,6 +737,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
             owner_pubkey_b64,
             owner_pubkey_file,
             daemon_key,
+            canary_key,
             secret,
             tenant,
             vault,
@@ -763,6 +764,8 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
             )?;
             let effective = signed_lease.verify(&owner_key, now)?;
             let daemon_signing_key = load_signing_key(&daemon_key)?;
+            let canary = canary_key.as_deref().map(crate::canary::load_issuer).transpose()?;
+            let vault_custody = secret.is_some();
 
             let (executor, redactor, kill_switch, quota_gate, approval_store, approval_tenant) =
                 if let Some(secret_name_raw) = secret {
@@ -1078,6 +1081,10 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                     bail!("either --secret (vault custody) or --secret-env must be specified");
                 };
 
+            let canary_guard = canary.map(|issuer| {
+                let vault = approval_store.as_ref().filter(|_| vault_custody);
+                crate::canary::guard(issuer, vault)
+            });
             let approver = match approval_dir {
                 Some(dir) => CliStepUpApprover::ApprovalDir(Box::new(FileDirStepUpApprover::new(
                     dir,
@@ -1122,6 +1129,7 @@ pub fn mcp(opts: &Options, cmd: McpCmd) -> Result<()> {
                 redactor: Some(redactor),
                 kill_switch,
                 quota_gate,
+                canary_guard,
             };
 
             let stdin = io::stdin();

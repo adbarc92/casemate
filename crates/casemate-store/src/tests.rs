@@ -281,6 +281,58 @@ fn kill_switch_survives_reopen_and_rejects_rollback() {
 }
 
 #[test]
+fn canary_revocations_survive_reopen_and_keep_first_trip_metadata() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("canary.db");
+    let db = SqliteStore::open(&path).unwrap();
+    let reader = SqliteStore::open(&path).unwrap();
+    assert!(!reader.is_canary_revoked("aa").unwrap());
+    db.record_canary_revocation("aa", Some("lease-1"), "first", 10)
+        .unwrap();
+    assert!(reader.is_canary_revoked("aa").unwrap());
+    reader
+        .record_canary_revocations(&[("aa", None), ("bb", None)], "second", 20)
+        .unwrap();
+    drop(db);
+    drop(reader);
+
+    let db = SqliteStore::open(&path).unwrap();
+    assert!(db.is_canary_revoked("aa").unwrap());
+    assert!(db.is_canary_revoked("bb").unwrap());
+    assert!(!db.is_canary_revoked("cc").unwrap());
+    let first: (String, String, i64) = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT lease_id, reason, tripped_at_ms FROM canary_revocations
+             WHERE lease_fingerprint_hex = 'aa'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(first, ("lease-1".into(), "first".into(), 10));
+}
+
+#[test]
+fn canary_revocations_roll_back_entire_batch_on_write_failure() {
+    let db = SqliteStore::open_in_memory().unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON canary_revocations
+             WHEN NEW.lease_fingerprint_hex = 'bb'
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )
+        .unwrap();
+    let err = db
+        .record_canary_revocations(&[("aa", None), ("bb", None)], "trip", 10)
+        .unwrap_err();
+    assert!(matches!(err, CasemateError::StorageError(_)));
+    assert!(!db.is_canary_revoked("aa").unwrap());
+    assert!(!db.is_canary_revoked("bb").unwrap());
+}
+
+#[test]
 fn persistent_schema_and_connection_settings() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store.db");

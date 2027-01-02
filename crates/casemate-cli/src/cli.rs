@@ -166,6 +166,9 @@ pub enum Command {
     /// Issue, offline-attenuate, digest, or verify attenuatable Ed25519 Action Leases.
     #[command(subcommand)]
     Lease(LeaseCmd),
+    /// Provision, mint and verify traceable lease decoys.
+    #[command(subcommand)]
+    Canary(CanaryCmd),
     /// Run the zero-ambient-authority MCP JSON-RPC 2.0 stdio server for IDEs and agents.
     #[command(subcommand)]
     Mcp(McpCmd),
@@ -411,6 +414,44 @@ pub enum LeaseCmd {
     },
 }
 
+#[derive(clap::ValueEnum, Clone, Copy)]
+pub enum CanaryEncoding {
+    Hex,
+    #[value(name = "base64url", alias = "base64-url")]
+    Base64Url,
+    Uuid,
+    Prefixed,
+}
+
+#[derive(Subcommand)]
+pub enum CanaryCmd {
+    /// Create a dedicated owner-only 256-bit canary key. Never overwrites.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print JSON containing the decoy and its trace metadata.
+    Mint {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        lease_id: String,
+        #[arg(long, value_enum, default_value = "hex")]
+        style: CanaryEncoding,
+        /// Required for prefixed style. Use 1–12 ASCII letters, digits, dots, underscores or hyphens.
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Read one candidate from stdin and print authenticated metadata only.
+    Verify {
+        #[arg(long)]
+        key: PathBuf,
+        /// Additionally require this lease to match.
+        #[arg(long)]
+        lease_id: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum McpCmd {
     /// Serve a reviewed or compiled CapabilityPack over MCP JSON-RPC 2.0 stdio.
@@ -438,6 +479,9 @@ pub enum McpCmd {
         /// Path to the daemon Ed25519 signing key for ActionReceipts (private ACL enforced).
         #[arg(long)]
         daemon_key: PathBuf,
+        /// Enable automatic canary revocation (durable with --secret, in memory with --secret-env).
+        #[arg(long)]
+        canary_key: Option<PathBuf>,
         /// Vault secret name to load from --db + --keys-dir (preferred: zero raw secret in caller env).
         #[arg(
             long,
