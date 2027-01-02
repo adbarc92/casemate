@@ -157,6 +157,33 @@
       "size": "M"
     },
     {
+      "id": "B-v2-6-canary-leases",
+      "title": "Casemate v2.6 adversarial hardening (#1) and Canary Leases + MCP strayIn auto-revocation (#2)",
+      "kind": "task",
+      "status": "done",
+      "exec_class": "autonomous",
+      "source": "docs/STATUS.md",
+      "deps": [
+        {
+          "on": "B-v2-5-public-launch",
+          "hard": true,
+          "why": "Hardens v2.5 runtime and adds stateless traceable canary leases with durable SQLite revocation."
+        }
+      ],
+      "writes": [
+        "crates/casemate-lease/",
+        "crates/casemate-store/",
+        "crates/casemate-mcp/",
+        "crates/casemate-cli/",
+        "docs/STATUS.md",
+        "docs/work-graph.json"
+      ],
+      "done_when": "cargo test --workspace, clippy -D warnings, Atlas lint, and 4/4 sabotage tests pass with Canary Leases E2E verified.",
+      "verify": "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && node .atlas/atlas.mjs lint && node --test docs/atlas/sabotage.test.mjs",
+      "undo": "cheap",
+      "size": "M"
+    },
+    {
       "id": "D-public-release",
       "title": "Lock final public project name, publish Apache-2.0 repository, and run owner-only OS service installation",
       "kind": "decision",
@@ -166,9 +193,9 @@
       "source": "docs/STATUS.md",
       "deps": [
         {
-          "on": "B-v2-5-public-launch",
+          "on": "B-v2-6-canary-leases",
           "hard": true,
-          "why": "Publish after v2.5 public hygiene and verification are complete."
+          "why": "Publish after v2.6 hardening and Canary Leases verification are complete."
         }
       ],
       "writes": ["outside:public-git-remote", "outside:os-service"],
