@@ -57,6 +57,13 @@ CREATE TABLE IF NOT EXISTS killswitch_state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS canary_revocations (
+    lease_fingerprint_hex TEXT PRIMARY KEY,
+    lease_id TEXT,
+    reason TEXT NOT NULL,
+    tripped_at_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS lease_usage_totals (
     lease_id TEXT NOT NULL,
     operation TEXT NOT NULL,

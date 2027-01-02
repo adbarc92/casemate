@@ -30,6 +30,7 @@ pub async fn run(opts: Options, cmd: Command) -> Result<()> {
         Command::Adopt { dir, apply } => return v2::adopt(&dir, apply),
         Command::Pack(pack_cmd) => return v2::pack(pack_cmd),
         Command::Lease(lease_cmd) => return v2::lease(lease_cmd),
+        Command::Canary(cmd) => return crate::canary::run(cmd),
         Command::Mcp(mcp_cmd) => return v2::mcp(&opts, mcp_cmd),
         Command::Service(service_cmd) => return v2::service(service_cmd),
         Command::Receipt(receipt_cmd) => return v2::receipt(receipt_cmd),

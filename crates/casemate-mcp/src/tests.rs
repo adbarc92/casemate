@@ -65,6 +65,7 @@ fn server(now: DateTime<Utc>, approve: bool) -> Server {
         redactor: Some(Redactor::from_secrets(&[&SecretString::new(SECRET.into())])),
         kill_switch: None,
         quota_gate: None,
+        canary_guard: None,
     }
 }
 
@@ -75,6 +76,141 @@ fn call(server: &mut Server, now: DateTime<Utc>, name: &str, arguments: Value) -
     let reply: Value=serde_json::from_str(&line).unwrap();
     assert_eq!(reply["id"],"req");
     reply
+}
+
+#[test]
+fn canary_guard_revokes_all_owners_and_the_active_lease() {
+    let issuer = CanaryIssuer::new(CanaryKey::generate());
+    let hex = issuer.mint("owner-1", CanaryStyle::Hex).unwrap().token;
+    let uuid = issuer.mint("owner-2", CanaryStyle::Uuid).unwrap().token;
+    let guard = InMemoryCanaryGuard::new(issuer);
+    let params = json!({(hex): [{"nested": format!("input\n{uuid}")}]});
+    let hits = guard.inspect_and_revoke("active", &params, Utc::now()).unwrap();
+    assert_eq!(hits.len(), 2);
+    for lease in ["active", "owner-1", "owner-2"] {
+        assert!(guard.check_revoked(lease).unwrap());
+    }
+    assert!(!guard.check_revoked("other").unwrap());
+}
+
+struct NoDownstreamChecks;
+
+impl KillSwitchGate for NoDownstreamChecks {
+    fn check_operation(&self, _: &PackOperation, _: DateTime<Utc>) -> Result<(), McpError> {
+        panic!("canary denial must precede the kill switch")
+    }
+}
+
+impl QuotaGate for NoDownstreamChecks {
+    fn claim(&self, _: &QuotaClaimRequest<'_>) -> Result<(), McpError> {
+        panic!("canary denial must not claim quota")
+    }
+}
+
+#[test]
+fn canary_calls_are_signed_and_denied_before_other_gates() {
+    let now = Utc::now();
+    let mut s = server(now, true);
+    let issuer = CanaryIssuer::new(CanaryKey::generate());
+    let token = issuer.mint("owner", CanaryStyle::Hex).unwrap().token;
+    s.canary_guard = Some(Box::new(InMemoryCanaryGuard::new(issuer)));
+    let args = json!({"resource": REPO, "pull_number": 7});
+    let preflight = json!({"jsonrpc":"2.0", "id":1, "method":"tools/preflight",
+        "params":{"name":READ, "arguments":args}}).to_string();
+    s.kill_switch = Some(Box::new(NoDownstreamChecks));
+    s.quota_gate = Some(Box::new(NoDownstreamChecks));
+    let tripped = call(&mut s, now, READ, json!({"resource":REPO, "pull_number":token}));
+    assert_eq!(tripped["error"], json!({
+        "code":-32005, "message":"Canary token tripped; lease revoked"
+    }));
+    let result = s.handle_jsonrpc_line(&preflight, now).unwrap();
+    let reply = serde_json::from_str::<Value>(&result).unwrap();
+    assert_eq!(reply["result"]["denial_code"], "canary_revoked");
+    assert_eq!(reply["result"]["allowed"], false);
+    assert_eq!(call(&mut s, now, READ, args), tripped);
+    assert_eq!(s.executor.0.get(), 0);
+    check_chain(&s.journal, &[ActionDecision::Denied; 2]);
+    let receipts = s.journal.receipts();
+    assert_eq!(receipts[0].outcome, "canary_tripped");
+    assert_eq!(receipts[0].flow_labels, [FlowLabel::Untrusted("canary_stray_in".into())]);
+    assert_eq!(receipts[1].outcome, "canary_revoked");
+    assert!(receipts[1].flow_labels.is_empty());
+    assert!(!serde_json::to_string(receipts).unwrap().contains(&token));
+}
+
+#[test]
+fn canary_guard_allows_clean_calls_and_preflight_never_trips() {
+    let now = Utc::now();
+    let mut s = server(now, true);
+    let issuer = CanaryIssuer::new(CanaryKey::generate());
+    let token = issuer.mint("owner", CanaryStyle::Hex).unwrap().token;
+    s.canary_guard = Some(Box::new(InMemoryCanaryGuard::new(issuer)));
+    let preflight = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/preflight",
+        "params":{"name":READ, "arguments":{"resource":REPO, "pull_number":token}}
+    });
+    let reply = s.handle_jsonrpc_line(&preflight.to_string(), now).unwrap();
+    assert!(!reply.contains(&token));
+    assert!(s.journal.receipts().is_empty());
+    assert!(!s.canary_guard.as_ref().unwrap().check_revoked("owner").unwrap());
+    let result = call(&mut s, now, READ, json!({"resource":REPO, "pull_number":7}));
+    assert!(result["result"].is_object());
+    assert_eq!(s.executor.0.get(), 1);
+    check_chain(&s.journal, &[ActionDecision::Allowed]);
+}
+
+#[test]
+fn canary_guard_failures_deny_without_echoing_the_error() {
+    struct BrokenGuard { fail_check: bool }
+    impl CanaryGuard for BrokenGuard {
+        fn check_revoked(&self, _: &str) -> Result<bool, McpError> {
+            if self.fail_check {
+                Err(McpError::InvalidRequest(SECRET.into()))
+            } else {
+                Ok(false)
+            }
+        }
+
+        fn inspect_and_revoke(
+            &self, _: &str, _: &Value, _: DateTime<Utc>,
+        ) -> Result<Vec<VerifiedCanary>, McpError> {
+            assert!(!self.fail_check);
+            Err(McpError::InvalidRequest(SECRET.into()))
+        }
+    }
+
+    let now = Utc::now();
+    let mut s = server(now, true);
+    for fail_check in [true, false] {
+        s.canary_guard = Some(Box::new(BrokenGuard { fail_check }));
+        if fail_check {
+            let preflight = json!({"jsonrpc":"2.0","id":1,"method":"tools/preflight"});
+            let result = s.handle_jsonrpc_line(&preflight.to_string(), now).unwrap();
+            assert!(!result.contains(SECRET));
+            let reply = serde_json::from_str::<Value>(&result).unwrap();
+            assert_eq!(reply["result"]["denial_code"], "canary_revoked");
+        }
+        let reply = call(&mut s, now, READ, json!({"resource":REPO, "pull_number":7}));
+        assert_eq!(reply["error"]["code"], -32005);
+    }
+    assert_eq!(s.executor.0.get(), 0);
+    check_chain(&s.journal, &[ActionDecision::Denied; 2]);
+    assert!(s.journal.receipts().iter().all(|r| r.outcome == "canary_revoked"));
+}
+
+#[test]
+fn canary_in_tool_name_trips_even_without_arguments() {
+    let now = Utc::now();
+    let mut s = server(now, true);
+    let issuer = CanaryIssuer::new(CanaryKey::generate());
+    let token = issuer.mint("owner", CanaryStyle::Hex).unwrap().token;
+    s.canary_guard = Some(Box::new(InMemoryCanaryGuard::new(issuer)));
+    let reply = call(&mut s, now, &token, Value::Null);
+    assert_eq!(reply["error"]["code"], -32005);
+    assert!(!reply.to_string().contains(&token));
+    check_chain(&s.journal, &[ActionDecision::Denied]);
+    assert_eq!(s.journal.receipts()[0].operation, "[unlisted]");
+    assert!(!serde_json::to_string(s.journal.receipts()).unwrap().contains(&token));
 }
 
 #[test]
@@ -418,6 +554,7 @@ max = 50000000
         redactor: None,
         kill_switch: None,
         quota_gate: None,
+        canary_guard: None,
     };
     let valid_call = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -455,6 +592,7 @@ max = 50000000
             spent: spent.clone(),
             cap: 500,
         })),
+        canary_guard: None,
     };
 
     // Negative predicate tests: spoofed email display name, wrong domain, bad enum, >max array, out-of-range int, float.

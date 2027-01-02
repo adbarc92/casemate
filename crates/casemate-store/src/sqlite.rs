@@ -423,6 +423,58 @@ impl SqliteStore {
     }
 }
 
+impl SqliteStore {
+    /// Persist the first trip for a lease fingerprint. Supply only value-free metadata.
+    pub fn record_canary_revocation(
+        &self,
+        lease_fingerprint_hex: &str,
+        lease_id: Option<&str>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.record_canary_revocations(&[(lease_fingerprint_hex, lease_id)], reason, now_ms)
+    }
+
+    /// Revoke all affected fingerprints atomically, preserving prior trip metadata.
+    pub fn record_canary_revocations(
+        &self,
+        entries: &[(&str, Option<&str>)],
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO canary_revocations
+                        (lease_fingerprint_hex, lease_id, reason, tripped_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(lease_fingerprint_hex) DO NOTHING",
+                )
+                .map_err(storage_error)?;
+            for &(fingerprint, lease_id) in entries {
+                insert
+                    .execute(params![fingerprint, lease_id, reason, now_ms])
+                    .map_err(storage_error)?;
+            }
+        }
+        tx.commit().map_err(storage_error)
+    }
+
+    pub fn is_canary_revoked(&self, lease_fingerprint_hex: &str) -> Result<bool> {
+        self.lock()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM canary_revocations WHERE lease_fingerprint_hex = ?1)",
+                [lease_fingerprint_hex],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)
+    }
+}
+
 /// Parameters for atomically claiming one durable lease invocation (call count, rolling window,
 /// and cumulative spend ceiling) before upstream execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

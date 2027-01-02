@@ -339,6 +339,7 @@ fn server(configure: impl FnOnce(&mut PackOperation)) -> Server {
         redactor: None,
         kill_switch: None,
         quota_gate: None,
+        canary_guard: None,
     }
 }
 

@@ -4,6 +4,7 @@
 pub mod adopt;
 mod audit;
 pub mod aws;
+mod canary;
 pub mod error;
 pub mod http_executor;
 pub mod journal_store;
